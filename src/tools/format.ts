@@ -3,7 +3,7 @@
  * ("16:42"), delays in minutes, and no empty fields.
  */
 import type { Journey, JourneyLeg, LegEvent } from "../core/journeys";
-import { formatDuration, formatTimeRelative } from "../core/time";
+import { formatDuration, formatTimeRelative, minutesBetween } from "../core/time";
 import type { BoardEntry, Station, StationWithDistance, StopRef } from "../core/types";
 import { roundKm } from "../core/geo";
 
@@ -90,7 +90,19 @@ function formatEvent(event: LegEvent | undefined, ref: Date): Json | undefined {
   });
 }
 
+function formatWalk(leg: JourneyLeg, ref: Date): Json {
+  const minutes = leg.arrival ? minutesBetween(leg.departure.time, leg.arrival.time) : undefined;
+  const meters = leg.walk?.distanceMeters;
+  return compact({
+    walk: `${leg.train.name}${minutes !== undefined ? ` ${formatDuration(minutes)}` : ""}${meters ? ` (ca. ${meters} m)` : ""}`,
+    from: leg.departure.stop.name,
+    to: leg.to.name,
+    departure: formatTimeRelative(leg.departure.time, ref),
+  });
+}
+
 function formatLeg(leg: JourneyLeg, ref: Date): Json {
+  if (leg.walk) return formatWalk(leg, ref);
   return compact({
     train: leg.train.name,
     operator: leg.train.operator,
@@ -121,10 +133,14 @@ export function formatJourney(journey: Journey, ref: Date): Json {
   });
 }
 
-export function formatStation(station: Station | StationWithDistance): Json {
+const KIND_LABELS = { address: "Adresse", place: "Ort" } as const;
+
+export function formatStation(station: Station | StationWithDistance, opts: { showProvider?: boolean } = {}): Json {
   return compact({
     name: station.name,
     id: station.id,
+    type: station.kind ? KIND_LABELS[station.kind] : undefined,
+    provider: opts.showProvider ? station.providerId : undefined,
     otherIds: station.stopIds.length > 1 ? station.stopIds.filter((id) => id !== station.id) : undefined,
     distanceKm: "distanceKm" in station ? roundKm(station.distanceKm) : undefined,
     category: station.category,

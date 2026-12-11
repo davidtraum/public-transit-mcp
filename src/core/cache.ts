@@ -7,6 +7,7 @@ import type { ProviderContext } from "./provider";
  *   (per location) → loader. Used for large, slowly changing data such as the
  *   station index.
  * - `memo`: short-lived in-memory memoisation for cheap lookups.
+ * - `cached`: `memo` plus the Cache API, for upstream responses (e.g. Transitous).
  */
 
 interface MemoryEntry {
@@ -115,6 +116,45 @@ export async function memo<T>(key: string, ttlSeconds: number, load: () => Promi
   }
   memoEntries.set(key, { expires: Date.now() + ttlSeconds * 1000, value });
   return value;
+}
+
+/**
+ * Memoises a JSON-serialisable value in memory (bounded, per isolate) and in
+ * the Cache API (per location, shared by all isolates there). Meant for
+ * upstream API responses that many requests may share, e.g. geocoding results.
+ */
+export async function cached<T>(
+  key: string,
+  ttlSeconds: number,
+  ctx: ProviderContext,
+  load: () => Promise<T>,
+): Promise<T> {
+  return memo(key, ttlSeconds, async () => {
+    const cache = edgeCache();
+    const request = cacheRequest(key);
+    if (cache) {
+      try {
+        const response = await cache.match(request);
+        if (response) return (await response.json()) as T;
+      } catch {
+        // Cache API unavailable – fall through
+      }
+    }
+    const value = await load();
+    if (cache) {
+      ctx.waitUntil(
+        cache
+          .put(
+            request,
+            new Response(JSON.stringify(value), {
+              headers: { "Content-Type": "application/json", "Cache-Control": `public, max-age=${ttlSeconds}` },
+            }),
+          )
+          .catch(() => undefined),
+      );
+    }
+    return value;
+  });
 }
 
 /** For tests. */

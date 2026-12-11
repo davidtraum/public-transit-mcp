@@ -224,7 +224,10 @@ describe("authentication", () => {
     expect(await info.json()).toMatchObject({
       mcpEndpoint: "https://x.dev/mcp",
       authentication: "Bearer token required",
-      providers: [{ id: "db", configured: true }],
+      providers: [
+        { id: "db", configured: true },
+        { id: "transitous", configured: false },
+      ],
     });
     expect((await worker.fetch(new Request("https://x.dev/health"), env, ctx)).status).toBe(200);
   });

@@ -1,7 +1,7 @@
 /**
  * Provider-independent domain model.
  *
- * Every transit provider (Deutsche Bahn, later e.g. regional EFA/HAFAS/TRIAS APIs)
+ * Every transit provider (Deutsche Bahn, Transitous, later e.g. regional APIs)
  * maps its API responses onto these types, so that the MCP tools and the
  * journey planner work the same way for all providers.
  */
@@ -15,8 +15,12 @@ export type TransportType =
   | "SUBWAY"
   | "TRAM"
   | "BUS"
+  /** Long-distance bus [Fernbus]. */
+  | "COACH"
   | "FERRY"
   | "SHUTTLE"
+  /** Aerial lift or funicular [Seilbahn, Standseilbahn]. */
+  | "CABLE_CAR"
   | "FLIGHT"
   | "CHARTER_TRAIN"
   | "UNKNOWN";
@@ -30,8 +34,10 @@ export const TRANSPORT_TYPES: readonly TransportType[] = [
   "SUBWAY",
   "TRAM",
   "BUS",
+  "COACH",
   "FERRY",
   "SHUTTLE",
+  "CABLE_CAR",
   "FLIGHT",
   "CHARTER_TRAIN",
   "UNKNOWN",
@@ -70,6 +76,11 @@ export interface Station {
   category?: number;
   /** Additional provider-specific identifiers (e.g. StaDa number, RIL100 code). */
   extra?: Record<string, string | number>;
+  /**
+   * Set if this is not a stop but an address or another place (e.g. a POI or a
+   * town) that only providers with door-to-door routing can use.
+   */
+  kind?: "address" | "place";
 }
 
 export interface StationWithDistance extends Station {

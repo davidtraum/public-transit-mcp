@@ -11,6 +11,7 @@ import type {
   Station,
   StationDetails,
   StationWithDistance,
+  TransportType,
 } from "../../core/types";
 import type { Env } from "../../env";
 import { DbApiClient } from "./client";
@@ -75,6 +76,8 @@ export class DbProvider implements TransitProvider {
     arrivals: true,
     stationDetails: true,
     facilityStatus: true,
+    journeyPlanning: false,
+    addresses: false,
     maxStopsPerBoard: MAX_STOP_PLACES,
   };
 
@@ -194,6 +197,12 @@ export class DbProvider implements TransitProvider {
   async getBoard(query: BoardQuery): Promise<Board> {
     const stopIds = [...new Set(query.stopIds)].slice(0, MAX_STOP_PLACES);
     if (stopIds.length === 0) throw new UserFacingError("Keine Haltestelle für die Abfrage angegeben.");
+    if (query.transportTypes && query.transportTypes.length > 0) {
+      // OpenBoards knows no long-distance buses or cable cars: drop them from the filter.
+      const transportTypes = query.transportTypes.filter((t) => !NON_RAIL_BOARD_TYPES.has(t));
+      if (transportTypes.length === 0) return emptyBoard(query, stopIds);
+      query = { ...query, transportTypes };
+    }
 
     const maxRequests = Math.max(1, query.maxRequests ?? 2);
     const end = query.until.getTime();
@@ -281,6 +290,20 @@ export class DbProvider implements TransitProvider {
       throw error;
     }
   }
+}
+
+/** Transport types that OpenBoards does not know. */
+const NON_RAIL_BOARD_TYPES = new Set<TransportType>(["COACH", "CABLE_CAR"]);
+
+function emptyBoard(query: BoardQuery, stopIds: string[]): Board {
+  return {
+    kind: query.kind,
+    entries: [],
+    stops: stopIds.map((id) => ({ id, name: id })),
+    coveredUntil: query.until.toISOString(),
+    truncated: false,
+    messages: [],
+  };
 }
 
 function reason(result: PromiseSettledResult<unknown>): string {

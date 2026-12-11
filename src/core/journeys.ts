@@ -39,7 +39,10 @@ export interface LegEvent {
 
 export interface JourneyLeg {
   journeyId: string;
+  /** For walking legs a pseudo entry named "Fußweg". */
   train: TrainInfo;
+  /** Set for walking legs (transfers, first/last mile); only from providers with native routing. */
+  walk?: { distanceMeters?: number };
   direction?: string;
   departure: LegEvent;
   /** Where the traveller leaves the train. */

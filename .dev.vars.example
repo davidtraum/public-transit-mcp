@@ -5,6 +5,13 @@
 DB_CLIENT_ID=your-client-id
 DB_API_KEY=your-api-key
 
+# Optional: Transitous (https://transitous.org) for door-to-door routing incl.
+# buses and trams. Its usage policy requires a contact (e-mail address or URL)
+# in the User-Agent; without it the Transitous provider stays off.
+# TRANSITOUS_CONTACT=you@example.org
+# Optional: another MOTIS 2 instance (default: https://api.transitous.org/api/)
+# TRANSITOUS_BASE_URL=http://localhost:8080/api/
+
 # Optional: protect the MCP endpoint. Clients must then send
 # "Authorization: Bearer <token>" or append "?token=<token>" to the URL.
 # MCP_AUTH_TOKEN=choose-a-long-random-string

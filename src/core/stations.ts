@@ -11,6 +11,12 @@ export interface ResolvedStation {
 
 const ID_PATTERN = /^\d{1,9}$/;
 
+/** True if the input is a stop id of the provider rather than a name. */
+export function isStopId(provider: TransitProvider, input: string): boolean {
+  const value = input.trim();
+  return provider.isStopId ? provider.isStopId(value) : ID_PATTERN.test(value);
+}
+
 /**
  * Resolves user input (station name or id) to a station of the provider.
  * Names are matched fuzzily; the best match wins and runner-ups are returned.
@@ -22,7 +28,7 @@ export async function resolveStation(
   const value = input.trim();
   if (value === "") throw new UserFacingError("Bitte einen Bahnhof angeben.");
 
-  if (ID_PATTERN.test(value)) {
+  if (isStopId(provider, value)) {
     const station = await provider.getStation(value);
     if (station) return { station, alternatives: [] };
     // Unknown to the master data, but boards may still work for it (e.g. EVA numbers of non-DB stops).
@@ -60,7 +66,7 @@ export async function resolveTarget(
   input: string,
 ): Promise<StationTarget> {
   const { station, alternatives } = await resolveStation(provider, input);
-  const isId = ID_PATTERN.test(input.trim());
+  const isId = isStopId(provider, input);
   const tokens = isId ? undefined : queryTokens(input);
   return {
     query: input,

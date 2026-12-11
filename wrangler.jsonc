@@ -7,10 +7,14 @@
   "observability": { "enabled": true },
 
   // Non-secret configuration. Secrets (DB_CLIENT_ID, DB_API_KEY, MCP_AUTH_TOKEN)
-  // are set with `npx wrangler secret put <NAME>` – never commit them here.
+  // and the Transitous contact (TRANSITOUS_CONTACT, personal data) are set with
+  // `npx wrangler secret put <NAME>` – never commit them here.
   "vars": {
-    // Provider used when a tool call does not name one explicitly.
-    "DEFAULT_PROVIDER": "db",
+    // "auto": the server picks the provider per tool (see README). A provider id
+    // such as "db" uses that provider for every tool call without `provider`.
+    "DEFAULT_PROVIDER": "auto",
+    // MOTIS 2 API used by the Transitous provider (change it for a self-hosted MOTIS).
+    "TRANSITOUS_BASE_URL": "https://api.transitous.org/api/",
     // Language for station names and disruption texts: "deu" or "eng".
     "RESPONSE_LANGUAGE": "deu"
   }

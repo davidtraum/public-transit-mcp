@@ -1,7 +1,7 @@
 {
   "name": "public-transit-mcp",
-  "version": "0.1.0",
-  "description": "MCP server for public transport information (Deutsche Bahn first, more providers to follow), running on Cloudflare Workers.",
+  "version": "0.2.0",
+  "description": "MCP server for public transport information (Deutsche Bahn and Transitous), running on Cloudflare Workers.",
   "private": true,
   "type": "module",
   "scripts": {
