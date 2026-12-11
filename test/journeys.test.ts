@@ -6,10 +6,10 @@ import { resolveStation, resolveTarget } from "../src/core/stations";
 import { formatClock } from "../src/core/time";
 import { DbApiClient } from "../src/providers/db/client";
 import { DbProvider } from "../src/providers/db";
-import { at, BASE_URL, createMockDbApi } from "./helpers/mock-db-api";
+import { at, BASE_URL, createMockDbApi, type MockApiOptions, type MockTrain } from "./helpers/mock-db-api";
 
-function setup() {
-  const api = createMockDbApi();
+function setup(options: MockApiOptions = {}) {
+  const api = createMockDbApi(options);
   const provider = new DbProvider({
     client: new DbApiClient({ clientId: "c", apiKey: "k", baseUrl: BASE_URL, fetch: api.fetch }),
     ctx: { waitUntil: () => {} },
@@ -17,8 +17,8 @@ function setup() {
   return { api, provider };
 }
 
-async function plan(from: string, to: string, overrides: Partial<PlanOptions> = {}) {
-  const { api, provider } = setup();
+async function plan(from: string, to: string, overrides: Partial<PlanOptions> = {}, apiOptions: MockApiOptions = {}) {
+  const { api, provider } = setup(apiOptions);
   const origin = await resolveStation(provider, from);
   const destination = await resolveTarget(provider, to);
   const result = await planJourneys(provider, {
@@ -86,6 +86,98 @@ describe("planJourneys", () => {
 
     const none = await plan("Düsseldorf Hbf", "Solingen Hbf", { maxTransfers: 0 });
     expect(none.result.journeys).toEqual([]);
+  });
+});
+
+describe("diversions and replacement trains", () => {
+  const re7 = (id: string, number: number, stops: MockTrain["stops"], extra: Partial<MockTrain> = {}): MockTrain => ({
+    id,
+    category: "RE",
+    number,
+    line: "RE7",
+    type: "REGIONAL_TRAIN",
+    description: "RE 7",
+    delay: 0,
+    stops,
+    ...extra,
+  });
+  /** Regular route: Wuppertal – Solingen – Köln – Neuss, not via Düsseldorf. */
+  const regular = re7("re7-17431", 17431, [
+    { eva: "8000266", dep: "16:40" },
+    { eva: "8000087", arr: "16:50", dep: "16:51" },
+    { eva: "8000207", arr: "17:14", dep: "17:20" },
+    { eva: "8000274", arr: "17:50" },
+  ]);
+  const diverted = re7("re7-17433", 17433, [
+    { eva: "8000266", dep: "17:04" },
+    { eva: "8000087", arr: "17:14", dep: "17:15", cancelled: true },
+    { eva: "8000207", arr: "17:38", dep: "17:44", cancelled: true },
+    { eva: "8000085", arr: "17:25", dep: "17:27", additional: true },
+    { eva: "8000274", arr: "17:42" },
+  ]);
+  const direct = { maxTransfers: 0 } as const;
+  const DIVERSION = "Umleitung: Zug hält außerplanmäßig in Düsseldorf Hbf; entfallende Halte: Solingen Hbf, Köln Hbf";
+
+  it("returns only the diverted train and explains the diversion", async () => {
+    const { result } = await plan("Wuppertal Hbf", "Düsseldorf", direct, { trains: [regular, diverted] });
+    expect(result.journeys.map(summary)).toEqual(["RE 7 17:04-17:25"]);
+    expect(result.journeys[0]?.legs[0]?.warnings).toEqual([DIVERSION]);
+  });
+
+  it("explains the diversion when boarding at the additional stop", async () => {
+    const { result } = await plan("Düsseldorf Hbf", "Neuss", direct, { trains: [regular, diverted] });
+    expect(result.journeys.map(summary)).toEqual(["RE 7 17:27-17:42"]);
+    expect(result.journeys[0]?.legs[0]?.warnings).toEqual(["Zusatzhalt: Zug hält außerplanmäßig in Düsseldorf Hbf"]);
+  });
+
+  it("explains a diversion on the first leg of a transfer connection", async () => {
+    const s11: MockTrain = {
+      id: "s11",
+      category: "S",
+      number: 31113,
+      line: "S11",
+      type: "CITY_TRAIN",
+      description: "S 11",
+      stops: [
+        { eva: "8000085", dep: "17:35" },
+        { eva: "8001469", arr: "18:05" },
+      ],
+    };
+    const { result } = await plan("Wuppertal Hbf", "Dormagen", {}, { trains: [diverted, s11] });
+    expect(result.journeys.map(summary)).toEqual(["RE 7 > S 11 17:04-18:05"]);
+    expect(result.journeys[0]?.legs.map((l) => l.warnings)).toEqual([[DIVERSION], []]);
+  });
+
+  it("does not warn when the diversion does not affect the requested stops", async () => {
+    const { result } = await plan("Wuppertal Hbf", "Neuss", direct, { trains: [regular, diverted] });
+    expect(result.journeys.map(summary)).toEqual(["RE 7 16:40-17:50", "RE 7 17:04-17:42"]);
+    expect(result.journeys.map((j) => j.legs[0]?.warnings)).toEqual([[], []]);
+  });
+
+  it("does not announce an additional stop that was withdrawn again", async () => {
+    const withdrawn = {
+      ...diverted,
+      stops: diverted.stops.map((s) => (s.additional ? { ...s, cancelled: true } : s)),
+    };
+    const { result } = await plan("Wuppertal Hbf", "Düsseldorf", direct, { trains: [withdrawn] });
+    expect(result.journeys.map(summary)).toEqual(["RE 7 17:04-17:25 X"]);
+    expect(result.journeys[0]?.legs[0]?.warnings).toEqual(["Halt Düsseldorf Hbf entfällt"]);
+  });
+
+  it("marks replacement trains", async () => {
+    const replacement = re7(
+      "re7-28544",
+      28544,
+      [
+        { eva: "8000266", dep: "17:05", additional: true },
+        { eva: "8000085", arr: "17:26", dep: "17:27", additional: true },
+        { eva: "8000274", arr: "17:42", additional: true },
+      ],
+      { replacementFor: 17429 },
+    );
+    const { result } = await plan("Wuppertal Hbf", "Düsseldorf", direct, { trains: [replacement] });
+    expect(result.journeys.map(summary)).toEqual(["RE 7 17:05-17:26"]);
+    expect(result.journeys[0]?.legs[0]?.warnings).toEqual(["Ersatzzug für RE 7 (17429)"]);
   });
 });
 

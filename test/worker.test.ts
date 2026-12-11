@@ -104,6 +104,33 @@ describe("MCP endpoint", () => {
     expect(data.connections.at(-1)).toMatchObject({ departure: "16:58", status: "fällt aus / nicht fahrbar" });
   });
 
+  it("find_connections explains why a diverted train stops at the destination", async () => {
+    const trains = [
+      {
+        id: "re7",
+        category: "RE",
+        number: 17433,
+        line: "RE7",
+        type: "REGIONAL_TRAIN",
+        description: "RE 7",
+        stops: [
+          { eva: "8000266", dep: "17:04" },
+          { eva: "8000207", arr: "17:38", dep: "17:44", cancelled: true },
+          { eva: "8000085", arr: "17:25", dep: "17:27", additional: true },
+          { eva: "8000274", arr: "17:42" },
+        ],
+      },
+    ];
+    vi.stubGlobal("fetch", createMockDbApi({ trains }).fetch);
+    const { data } = await callTool("find_connections", { from: "Wuppertal Hbf", to: "Düsseldorf Hbf" });
+    expect(data.connections).toHaveLength(1);
+    expect(data.connections[0].legs[0]).toMatchObject({
+      train: "RE 7",
+      to: "Düsseldorf Hbf",
+      warnings: ["Umleitung: Zug hält außerplanmäßig in Düsseldorf Hbf; entfallende Halte: Köln Hbf"],
+    });
+  });
+
   it("shows the status of a cancelled train and alternatives sorted by arrival", async () => {
     const { data } = await callTool("find_alternatives", {
       from: "Düsseldorf Hbf",

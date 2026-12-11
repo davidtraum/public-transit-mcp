@@ -27,6 +27,8 @@ export interface MockStop {
   dep?: string;
   platform?: string;
   cancelled?: boolean;
+  /** Not part of the regular schedule [Zusatzhalt]. */
+  additional?: boolean;
 }
 
 export interface MockTrain {
@@ -40,6 +42,8 @@ export interface MockTrain {
   cancelled?: boolean;
   realtime?: boolean;
   note?: string;
+  /** Replacement train [Ersatzzug] for this train number. */
+  replacementFor?: number;
   stops: MockStop[];
 }
 
@@ -370,6 +374,7 @@ export function createMockDbApi(options: MockApiOptions = {}) {
                   evaNumber: v.eva,
                   displayPriority: n + 1,
                   ...(v.cancelled || train.cancelled ? { cancelled: true } : {}),
+                  ...(v.additional ? { additional: true } : {}),
                 })),
               }
             : {}),
@@ -386,6 +391,26 @@ export function createMockDbApi(options: MockApiOptions = {}) {
           timeType: realtime ? "PREVIEW" : "SCHEDULE",
           ...(stop.platform ? { platform: { name: stop.platform }, platformSchedule: { name: stop.platform } } : {}),
           ...(train.cancelled || stop.cancelled ? { cancelled: true } : {}),
+          ...(stop.additional ? { additional: true } : {}),
+          ...(train.replacementFor
+            ? {
+                replacementFor: [
+                  {
+                    administrationId: transport.administrationId,
+                    category: train.category,
+                    categoryInternal: train.category,
+                    journeyDescription: train.description,
+                    journeyID: `20261211-${train.replacementFor}`,
+                    journeyNumber: train.replacementFor,
+                    operationalJourneyNumber: String(train.replacementFor),
+                    type: train.type,
+                    ...(kind === "departures"
+                      ? { destination: { evaNumber: last.eva } }
+                      : { origin: { evaNumber: first.eva } }),
+                  },
+                ],
+              }
+            : {}),
           ...(messageIds ? { messages: messageIds } : {}),
           journeyInfo: {
             origin: { evaNumber: first.eva },
@@ -394,7 +419,7 @@ export function createMockDbApi(options: MockApiOptions = {}) {
             headerJourneyNumber: train.number,
             scheduledStartTime: iso(at(first.dep ?? first.arr ?? "00:00")),
             transportAtStart: { ...transport, direction: undefined, via: undefined },
-            type: "REGULAR",
+            type: train.replacementFor ? "REPLACEMENT" : "REGULAR",
             ...(train.cancelled ? { journeyCancelled: true } : {}),
           },
           transport,
