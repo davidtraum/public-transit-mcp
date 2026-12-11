@@ -6,7 +6,15 @@ import { TransitousProvider } from "../src/providers/transitous";
 import { toModes, toTransportType } from "../src/providers/transitous/mapping";
 import { SERVER_VERSION } from "../src/version";
 import { at } from "./helpers/mock-db-api";
-import { createMockTransitousApi, type MockTransitousOptions, T, TRANSITOUS_BASE_URL } from "./helpers/mock-transitous-api";
+import {
+  createMockTransitousApi,
+  DUESSELDORF_HBF_RAIL,
+  type MockTransitousOptions,
+  type MockTrip,
+  STOPS,
+  T,
+  TRANSITOUS_BASE_URL,
+} from "./helpers/mock-transitous-api";
 
 let api: ReturnType<typeof createMockTransitousApi>;
 
@@ -94,6 +102,20 @@ describe("TransitousProvider – stops", () => {
     const nearby = await provider.findNearbyStations({ latitude: 51.21996, longitude: 6.794316 }, 1, 10);
     expect(nearby.map((s) => s.name)).toEqual(["Düsseldorf Hbf"]);
     expect(nearby[0]?.id).toBe(T.duesseldorfHbf);
+    // Bus bays without parentId are merged into their station, with all modes.
+    const wuppertal = await provider.findNearbyStations({ latitude: 51.254362, longitude: 7.149546 }, 0.3, 10);
+    expect(wuppertal.map((s) => `${s.name}: ${s.extra?.modes}`)).toEqual([
+      "Wuppertal Hbf: Hochgeschwindigkeitszug, Regionalzug, S-Bahn, Bus",
+      "Wuppertal Döppersberg: Bus",
+    ]);
+    expect(wuppertal[0]?.id).toBe(T.wuppertalHbf);
+  });
+
+  it("drops geocoder duplicates of a station (other datasets, OSM objects)", async () => {
+    const { provider } = setup();
+    const [best, ...rest] = await provider.searchStations("Wuppertal Hbf", 5);
+    expect(best).toMatchObject({ id: T.wuppertalHbf, stopIds: [T.wuppertalHbf] });
+    expect(rest.map((s) => s.name)).toEqual([]);
   });
 });
 
@@ -144,6 +166,14 @@ describe("TransitousProvider – boards", () => {
   });
 });
 
+const journeyRequest = {
+  origin: station(T.wuppertalHbf, "Wuppertal Hbf"),
+  destination: station(T.duesseldorfHbf, "Düsseldorf Hbf"),
+  departureAfter: at("16:30"),
+  windowMinutes: 60,
+  limit: 5,
+};
+
 describe("TransitousProvider – journeys", () => {
   const request = {
     origin: station(T.wuppertalHbf, "Wuppertal Hbf"),
@@ -193,6 +223,124 @@ describe("TransitousProvider – journeys", () => {
     expect(params?.get("fromPlace")).toBe("51.2543,7.1495");
     expect(params?.get("transitModes")).toBe("REGIONAL_RAIL,SUBURBAN,BUS,TRAM");
     expect(params?.get("maxTransfers")).toBe("1");
+  });
+});
+
+describe("TransitousProvider – real-world data quirks", () => {
+  const trip = (overrides: Partial<MockTrip> & Pick<MockTrip, "id" | "calls">): MockTrip => ({
+    mode: "REGIONAL_RAIL",
+    displayName: "RE7 (17435)",
+    routeShortName: "RE7",
+    tripShortName: "017435",
+    headsign: "Düsseldorf Hbf",
+    agency: "National Express",
+    ...overrides,
+  });
+
+  it("names trains like DB, flags rail replacement buses and departure-only real-time data", async () => {
+    const trips = [
+      trip({
+        id: "re7",
+        delay: 12,
+        calls: [
+          { stop: T.wuppertalHbf, dep: "16:40", track: "1" },
+          { stop: T.duesseldorfHbf, arr: "17:10", track: "10", noRealtime: true },
+        ],
+      }),
+      trip({
+        id: "sev",
+        mode: "BUS",
+        displayName: "S8",
+        routeShortName: "S8",
+        tripShortName: "008162",
+        agency: "Nahreisezug",
+        realtime: false,
+        calls: [
+          { stop: T.doeppersberg, dep: "16:45" },
+          { stop: T.duesseldorfHbf, arr: "17:20" },
+        ],
+      }),
+      trip({
+        id: "schwebebahn",
+        mode: "OTHER",
+        routeType: 405,
+        displayName: "60",
+        routeShortName: "60",
+        tripShortName: "",
+        agency: "Schwebebahn",
+        calls: [
+          { stop: T.vohwinkel, dep: "16:50" },
+          { stop: T.wuppertalHbf, arr: "17:20" },
+        ],
+      }),
+    ];
+    const { provider } = setup({
+      trips,
+      itineraries: [
+        [{ trip: "re7", from: T.wuppertalHbf, to: T.duesseldorfHbf }],
+        [{ walk: 3, meters: 180, from: T.wuppertalHbf, to: T.doeppersberg }, { trip: "sev", from: T.doeppersberg, to: T.duesseldorfHbf }],
+        [{ trip: "schwebebahn", from: T.vohwinkel, to: T.wuppertalHbf }],
+      ],
+    });
+    const { journeys } = await provider.planJourneys({ ...journeyRequest, windowMinutes: 30 });
+    const re7 = journeys.find((j) => j.legs[0]?.train.name === "RE 7");
+    const sev = journeys.find((j) => j.legs[1]?.train.name === "S 8");
+    expect(re7?.legs[0]).toMatchObject({
+      train: { name: "RE 7", category: "RE", number: "17435", line: "RE7", type: "REGIONAL_TRAIN" },
+      departure: { delayMinutes: 12 },
+      arrival: { realtime: false },
+      warnings: ["Echtzeit nur für die Abfahrt (+12 min) – Ankunft und Anschlüsse können sich verschieben"],
+    });
+    expect(sev?.legs[1]).toMatchObject({
+      train: { name: "S 8", type: "CITY_TRAIN", replacementBy: "BUS", number: "8162" },
+      warnings: ["Schienenersatzverkehr mit Bus (S 8)"],
+    });
+    expect(sev?.regionalOnly).toBe(true);
+
+    const monorail = await provider.planJourneys({
+      ...journeyRequest,
+      origin: station(T.vohwinkel, "Wuppertal-Vohwinkel"),
+      destination: station(T.wuppertalHbf, "Wuppertal Hbf"),
+    });
+    expect(monorail.journeys[0]).toMatchObject({ regionalOnly: true, legs: [{ train: { name: "Schwebebahn 60", type: "TRAM" } }] });
+  });
+
+  it("drops a walk to the same station of another dataset and calls platform changes 'Umstieg'", async () => {
+    const { provider } = setup({
+      stops: [...STOPS, DUESSELDORF_HBF_RAIL],
+      itineraries: [
+        [
+          { trip: "s8-30837", from: T.wuppertalHbf, to: T.gerresheim },
+          { walk: 2, meters: 0, from: T.gerresheim, to: T.gerresheim },
+          { trip: "703-1", from: T.gerresheim, to: T.duesseldorfHbf },
+          { walk: 6, meters: 382, from: T.duesseldorfHbf, to: T.duesseldorfHbfRail },
+        ],
+      ],
+    });
+    const { journeys } = await provider.planJourneys({ ...journeyRequest, destination: station(T.duesseldorfHbfRail, "Düsseldorf Hauptbahnhof") });
+    const [journey] = journeys;
+    expect(journey?.legs.map((l) => l.train.name)).toEqual(["S 8", "Umstieg", "Tram 703"]);
+    expect(journey?.legs.at(-1)?.to.name).toBe("Düsseldorf Hbf");
+    expect(formatClock(journey?.arrivalTime ?? "")).toBe("17:42");
+    expect(journey?.durationMinutes).toBe(61);
+  });
+
+  it("gives addresses without an id their coordinates and finds departures around them", async () => {
+    const { api, provider } = setup();
+    const [address] = await provider.searchStations("Döppersberg", 1);
+    expect(address).toMatchObject({ id: "51.2537,7.1491", kind: "address", name: "Döppersberg, 42103 Wuppertal" });
+    const board = await provider.getBoard({ kind: "departures", stopIds: [address?.id ?? ""], from: at("16:30"), until: at("17:30") });
+    // All stops within the radius: the bus stop and Wuppertal Hbf.
+    expect(board.entries.map((e) => `${e.train.name} ${e.stop.name}`)).toEqual([
+      "Bus CE64 Wuppertal Döppersberg",
+      "S 8 Wuppertal Hbf",
+      "Bus 640 Wuppertal Döppersberg",
+      "Bus CE64 Wuppertal Döppersberg",
+      "ICE 945 Wuppertal Hbf",
+      "S 8 Wuppertal Hbf",
+    ]);
+    expect(api.requests.at(-1)?.params.get("center")).toBe("51.2537,7.1491");
+    expect(api.requests.at(-1)?.params.get("radius")).toBe("300");
   });
 });
 

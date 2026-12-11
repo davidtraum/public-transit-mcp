@@ -2,7 +2,9 @@
  * Mapping between the MOTIS 2 API (as run by Transitous) and the domain model.
  * Schema: OpenAPI_Schemas/transitous/MOTIS-2.11.4.json
  */
+import { distanceKm } from "../../core/geo";
 import type { Journey, JourneyLeg, LegEvent } from "../../core/journeys";
+import { tokenize } from "../../core/text";
 import { minutesBetween } from "../../core/time";
 import { isRegionalTransport, type BoardEntry, type Station, type StopRef, type TrainInfo, type TransportType } from "../../core/types";
 import type { components, operations } from "./generated/motis";
@@ -151,7 +153,8 @@ export function toModes(types: TransportType[] | undefined): Mode[] | undefined 
 /** German labels of the modes served at a stop, e.g. "Bus, Straßenbahn". */
 export function modeLabels(modes: Mode[] | undefined): string | undefined {
   if (!modes || modes.length === 0) return undefined;
-  const labels = [...new Set(modes.filter((m) => !isStreetMode(m)).map((m) => TYPE_LABELS[toTransportType(m)]))];
+  const types = modes.filter((m) => !isStreetMode(m)).map((m) => toTransportType(m));
+  const labels = [...new Set(types.filter((t) => t !== "UNKNOWN").map((t) => TYPE_LABELS[t]))];
   return labels.length > 0 ? labels.join(", ") : undefined;
 }
 
@@ -161,6 +164,8 @@ export function modeLabels(modes: Mode[] | undefined): string | undefined {
 
 interface VehicleSource {
   mode: Mode;
+  /** GTFS route_type, e.g. 12/405 = monorail. */
+  routeType?: number;
   displayName?: string;
   routeShortName?: string;
   tripShortName?: string;
@@ -193,24 +198,73 @@ function vehicleName(raw: string, type: TransportType): string {
   }
 }
 
+/** A rail line name such as "S8" or "RE 7" – on a bus it means rail replacement service [SEV]. */
+const RAIL_LINE = /^(S|RE|RB|IRE|MEX|ICE|IC|EC)\s?\d/i;
+/** GTFS route types of monorails (basic and extended); MOTIS reports them as mode OTHER. */
+const MONORAIL_ROUTE_TYPES = new Set([12, 405]);
+
 export function trainInfo(source: VehicleSource): TrainInfo {
-  const raw = (source.displayName || source.routeShortName || source.tripShortName || "").trim();
-  const type = toTransportType(source.mode, raw || source.category?.shortName);
-  const name = vehicleName(raw, type);
-  const trip = source.tripShortName?.trim();
+  // displayName is e.g. "S 6", "RE7 (17435)" (line plus trip number) or "640".
+  const display = source.displayName?.trim() ?? "";
+  const withNumber = /^(.*\S)\s*\((\d+)\)$/.exec(display);
+  const raw = (withNumber?.[1] || display || source.routeShortName || source.tripShortName || "").trim();
+  const trip = withNumber?.[2] ?? source.tripShortName?.trim();
+  const replacement = (source.mode === "BUS" || source.mode === "COACH") && RAIL_LINE.test(raw);
+  // Suspension railways (Wuppertal, Dortmund, Düsseldorf airport) are local transport like trams.
+  const monorail = source.mode === "OTHER" && source.routeType !== undefined && MONORAIL_ROUTE_TYPES.has(source.routeType);
+  const type = replacement
+    ? toTransportType("REGIONAL_RAIL", raw)
+    : monorail
+      ? "TRAM"
+      : toTransportType(source.mode, raw || source.category?.shortName);
+  const name = monorail ? (/bahn/i.test(raw) ? raw : `Schwebebahn ${raw}`.trim()) : vehicleName(raw, type);
   return {
     name,
     category: source.category?.shortName || /^([A-Za-zÄÖÜäöü]+)/.exec(name)?.[1] || TYPE_LABELS[type],
-    ...(trip && /^\d+$/.test(trip) ? { number: trip } : {}),
+    ...(trip && /^\d+$/.test(trip) ? { number: String(Number(trip)) } : {}),
     ...(source.routeShortName ? { line: source.routeShortName } : {}),
     type,
     ...(source.agencyName ? { operator: source.agencyName } : {}),
+    ...(replacement ? { replacementBy: "BUS" as const } : {}),
   };
 }
 
-/** Stop identity: the parent station if known, so platforms of one station compare equal. */
+/** IFOPT station code of a stop id, e.g. "de-DELFI_de:05111:18235:94:17" → "de:05111:18235". */
+const IFOPT = /^([^_]*_)?([a-z]{2}:\d+:\d+)/;
+
+function ifoptStation(id: string | undefined): string | undefined {
+  return id ? IFOPT.exec(id)?.[2] : undefined;
+}
+
+/**
+ * The station a stop id belongs to: platforms, bays and stop groups ("…_G")
+ * of one station share it, e.g. "de-DELFI_de:05111:18235".
+ */
+export function stationKey(id: string): string {
+  const match = IFOPT.exec(id);
+  return match ? `${match[1] ?? ""}${match[2]}` : id;
+}
+
+/** Stop identity: the station, so platforms of one station compare equal. */
 export function placeId(place: Place): string {
-  return place.parentId || place.stopId || `${place.lat},${place.lon}`;
+  const id = place.parentId || place.stopId;
+  return id ? stationKey(id) : `${place.lat},${place.lon}`;
+}
+
+/** Station-level key of a stop name (umlauts, "Hauptbahnhof" = "Hbf"). */
+export function nameKey(name: string): string {
+  return tokenize(name).join(" ");
+}
+
+/**
+ * True if two places are the same station: same IFOPT code (also across
+ * datasets, e.g. DELFI and a railway dataset) or same name a few steps apart.
+ */
+export function sameStation(a: Place, b: Place): boolean {
+  const ia = ifoptStation(a.parentId || a.stopId);
+  const ib = ifoptStation(b.parentId || b.stopId);
+  if (ia && ia === ib) return true;
+  return nameKey(a.name) === nameKey(b.name) && distanceKm({ latitude: a.lat, longitude: a.lon }, { latitude: b.lat, longitude: b.lon }) < 0.4;
 }
 
 export function stopRef(place: Place): StopRef {
@@ -305,9 +359,11 @@ const MAX_LISTED_STOPS = 5;
 function mapLeg(leg: Leg, index: number): JourneyLeg {
   const streetLabel = STREET_MODE_LABELS[leg.mode];
   if (streetLabel) {
+    // A walk within one station is a change of platform.
+    const label = leg.mode === "WALK" && sameStation(leg.from, leg.to) ? "Umstieg" : streetLabel;
     return {
       journeyId: `walk:${index}`,
-      train: { name: streetLabel, category: streetLabel, type: "UNKNOWN" },
+      train: { name: label, category: label, type: "UNKNOWN" },
       walk: leg.distance !== undefined ? { distanceMeters: Math.round(leg.distance) } : {},
       departure: legEvent(leg.from, leg.startTime, leg.scheduledStartTime, false, false),
       to: stopRef(leg.to),
@@ -329,33 +385,61 @@ function mapLeg(leg: Leg, index: number): JourneyLeg {
   }
   if (leg.scheduled === false) warnings.push("Zusätzliche Fahrt (nicht im Regelfahrplan)");
   if (leg.reservation === "COMPULSORY") warnings.push("Reservierung erforderlich");
+  const train = trainInfo(leg);
+  if (train.replacementBy) warnings.push(`Schienenersatzverkehr mit Bus (${train.name})`);
+
+  const departure = legEvent(
+    leg.from,
+    leg.startTime,
+    leg.scheduledStartTime,
+    hasRealtime(leg.from.departureTimestampReason, leg.realTime),
+    Boolean(leg.cancelled || leg.from.cancelled),
+  );
+  const arrival = legEvent(
+    leg.to,
+    leg.endTime,
+    leg.scheduledEndTime,
+    hasRealtime(leg.to.arrivalTimestampReason, leg.realTime),
+    Boolean(leg.cancelled || leg.to.cancelled),
+  );
+  // Real-time data for the departure only: a large delay probably carries over to the arrival.
+  if (departure.realtime && (departure.delayMinutes ?? 0) >= 5 && !arrival.realtime) {
+    warnings.push(
+      `Echtzeit nur für die Abfahrt (+${departure.delayMinutes} min) – Ankunft und Anschlüsse können sich verschieben`,
+    );
+  } else if (leg.from.departureTimestampReason === "INCONSISTENT_RT" || leg.to.arrivalTimestampReason === "INCONSISTENT_RT") {
+    warnings.push("Echtzeitdaten widersprüchlich – Zeiten unsicher");
+  }
 
   return {
     journeyId: leg.tripId ?? `leg:${index}`,
-    train: trainInfo(leg),
+    train,
     ...(leg.headsign ? { direction: leg.headsign } : {}),
-    departure: legEvent(
-      leg.from,
-      leg.startTime,
-      leg.scheduledStartTime,
-      hasRealtime(leg.from.departureTimestampReason, leg.realTime),
-      Boolean(leg.cancelled || leg.from.cancelled),
-    ),
+    departure,
     to: stopRef(leg.to),
-    arrival: legEvent(
-      leg.to,
-      leg.endTime,
-      leg.scheduledEndTime,
-      hasRealtime(leg.to.arrivalTimestampReason, leg.realTime),
-      Boolean(leg.cancelled || leg.to.cancelled),
-    ),
+    arrival,
     messages: alertTexts(leg.alerts, leg.from.alerts, leg.to.alerts),
     warnings,
   };
 }
 
+/**
+ * Drops a walk at the start or end that only leads to another stop of the
+ * same station – e.g. when the geocoder picked the station of a second
+ * dataset, which MOTIS connects with a footpath.
+ */
+function trimStationWalks(legs: Leg[]): Leg[] {
+  let start = 0;
+  let end = legs.length;
+  const isStationWalk = (leg: Leg | undefined) => leg?.mode === "WALK" && sameStation(leg.from, leg.to);
+  if (end - start > 1 && isStationWalk(legs[start])) start += 1;
+  if (end - start > 1 && isStationWalk(legs[end - 1])) end -= 1;
+  return legs.slice(start, end);
+}
+
 export function mapItinerary(itinerary: Itinerary): Journey {
-  const legs = itinerary.legs.map(mapLeg);
+  const kept = trimStationWalks(itinerary.legs);
+  const legs = kept.map(mapLeg);
   const transit = legs.filter((l) => !l.walk);
   const transferMinutes: number[] = [];
   for (let i = 1; i < transit.length; i++) {
@@ -363,12 +447,14 @@ export function mapItinerary(itinerary: Itinerary): Journey {
     const next = transit[i]?.departure.time;
     if (previous && next) transferMinutes.push(minutesBetween(previous, next));
   }
+  const departureTime = kept[0]?.startTime ?? itinerary.startTime;
+  const arrivalTime = kept[kept.length - 1]?.endTime ?? itinerary.endTime;
   return {
     legs,
     transfers: itinerary.transfers,
-    departureTime: itinerary.startTime,
-    arrivalTime: itinerary.endTime,
-    durationMinutes: Math.round(itinerary.duration / 60),
+    departureTime,
+    arrivalTime,
+    durationMinutes: minutesBetween(departureTime, arrivalTime),
     transferMinutes,
     cancelled: transit.some((l) => l.departure.cancelled || l.arrival?.cancelled || l.to.cancelled),
     regionalOnly: transit.length > 0 && transit.every((l) => isRegionalTransport(l.train.type)),
@@ -387,6 +473,8 @@ export function defaultArea(match: Match): string | undefined {
 export function matchToStation(match: Match, providerId: string): Station {
   const area = defaultArea(match);
   const isStop = match.type === "STOP";
+  // Addresses may come without an id: their coordinates identify them.
+  const id = match.id || `${match.lat},${match.lon}`;
   let name = match.name;
   if (match.type === "ADDRESS") {
     const street = [match.street ?? match.name, match.houseNumber].filter(Boolean).join(" ");
@@ -397,9 +485,10 @@ export function matchToStation(match: Match, providerId: string): Station {
   }
   const modes = modeLabels(match.modes);
   return {
-    id: match.id,
+    id,
     name,
-    stopIds: [match.id],
+    // The station key lets stops of the same station (platforms, other datasets) match by id.
+    stopIds: isStop ? unique([id, stationKey(id)]) : [id],
     coordinates: { latitude: match.lat, longitude: match.lon },
     providerId,
     ...(isStop ? {} : { kind: match.type === "ADDRESS" ? ("address" as const) : ("place" as const) }),
@@ -412,14 +501,18 @@ export function matchToStation(match: Match, providerId: string): Station {
 }
 
 export function placeToStation(place: Place, providerId: string): Station {
-  const id = placeId(place);
+  const id = place.stopId || `${place.lat},${place.lon}`;
   const modes = modeLabels(place.modes);
   return {
     id,
     name: place.name,
-    stopIds: [id],
+    stopIds: unique([id, placeId(place)]),
     coordinates: { latitude: place.lat, longitude: place.lon },
     providerId,
     ...(modes ? { extra: { modes } } : {}),
   };
+}
+
+function unique<T>(items: T[]): T[] {
+  return [...new Set(items)];
 }

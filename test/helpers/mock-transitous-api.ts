@@ -31,6 +31,8 @@ export interface MockCall {
   dep?: string;
   track?: string;
   cancelled?: boolean;
+  /** No real-time data for this call (even if the trip has some). */
+  noRealtime?: boolean;
 }
 
 export interface MockTrip {
@@ -39,6 +41,8 @@ export interface MockTrip {
   displayName: string;
   routeShortName: string;
   tripShortName?: string;
+  /** GTFS route_type. */
+  routeType?: number;
   headsign: string;
   agency: string;
   delay?: number;
@@ -75,7 +79,11 @@ export const T = {
   gerresheim: id("05111:18100"),
   duesseldorfHbf: id("05111:18235"),
   duesseldorfHbfTrack: id("05111:18235:3:4"),
+  /** The same station in a second (railway) dataset. */
+  duesseldorfHbfRail: "at-Railway-Current-Reference-Data-2026_de:05111:18235:93:16",
   koelnHbf: id("05315:11201"),
+  wuppertalHbfBay1: id("05124:11104:2:1"),
+  wuppertalHbfBay2: id("05124:11104:2:2"),
 };
 
 export const STOPS: MockStop[] = [
@@ -90,11 +98,27 @@ export const STOPS: MockStop[] = [
   { id: T.duesseldorfHbf, name: "Düsseldorf Hbf", lat: 51.21996, lon: 6.794316, modes: ["HIGHSPEED_RAIL", "REGIONAL_RAIL", "SUBURBAN", "TRAM", "SUBWAY", "BUS"], area: "Düsseldorf", importance: 1 },
   { id: T.duesseldorfHbfTrack, name: "Düsseldorf Hbf", lat: 51.21985, lon: 6.79425, modes: ["SUBURBAN"], area: "Düsseldorf", parentId: T.duesseldorfHbf },
   { id: T.koelnHbf, name: "Köln Hbf", lat: 50.943029, lon: 6.958729, modes: ["HIGHSPEED_RAIL", "REGIONAL_RAIL", "SUBURBAN"], area: "Köln", importance: 1 },
+  // Bus bays of Wuppertal Hbf without parentId, as /map/stops returns them.
+  { id: T.wuppertalHbfBay1, name: "Wuppertal Hbf", lat: 51.25486, lon: 7.15104, modes: ["BUS"], area: "Wuppertal", importance: 0.01 },
+  { id: T.wuppertalHbfBay2, name: "Wuppertal Hbf", lat: 51.255, lon: 7.15097, modes: ["BUS"], area: "Wuppertal", importance: 0.01 },
 ];
+
+/** Düsseldorf Hbf of a second dataset – only used by tests that add it. */
+export const DUESSELDORF_HBF_RAIL: MockStop = {
+  id: T.duesseldorfHbfRail,
+  name: "Düsseldorf Hauptbahnhof",
+  lat: 51.219597,
+  lon: 6.7948656,
+  modes: ["HIGHSPEED_RAIL", "REGIONAL_RAIL"],
+  area: "Düsseldorf",
+  importance: 1,
+};
 
 export const PLACES: MockPlace[] = [
   { type: "PLACE", id: "osm:relation:62478", name: "Wuppertal", lat: 51.2562, lon: 7.1508, area: "Wuppertal" },
   { type: "PLACE", id: "osm:relation:62539", name: "Düsseldorf", lat: 51.2254, lon: 6.7763, area: "Düsseldorf" },
+  // The station building as an OSM object: a duplicate of the stop for the geocoder.
+  { type: "PLACE", id: "osm:way:38968212", name: "Wuppertal Hauptbahnhof", lat: 51.2545, lon: 7.1497, area: "Wuppertal" },
   {
     type: "ADDRESS",
     id: "osm:node:4711",
@@ -106,6 +130,8 @@ export const PLACES: MockPlace[] = [
     lon: 6.7799,
     area: "Düsseldorf",
   },
+  // Addresses may come without an id.
+  { type: "ADDRESS", id: "", name: "Döppersberg", street: "Döppersberg", zip: "42103", lat: 51.2537, lon: 7.1491, area: "Wuppertal" },
 ];
 
 export const TRIPS: MockTrip[] = [
@@ -392,7 +418,7 @@ export function createMockTransitousApi(options: MockTransitousOptions = {}) {
 
   /** Realtime/planned times of a call. */
   function times(trip: MockTrip, call: MockCall) {
-    const realtime = trip.realtime ?? true;
+    const realtime = (trip.realtime ?? true) && !call.noRealtime;
     const delay = realtime ? (trip.delay ?? 0) * MINUTE : 0;
     const arrPlanned = call.arr ? at(call.arr).getTime() : undefined;
     const depPlanned = call.dep ? at(call.dep).getTime() : undefined;
@@ -434,6 +460,7 @@ export function createMockTransitousApi(options: MockTransitousOptions = {}) {
       agencyUrl: "https://example.org",
       routeId: `route-${trip.routeShortName}`,
       tripId: `20261211_${trip.id}`,
+      ...(trip.routeType !== undefined ? { routeType: trip.routeType } : {}),
       routeShortName: trip.routeShortName,
       routeLongName: "",
       tripShortName: trip.tripShortName ?? "",
@@ -580,7 +607,12 @@ export function createMockTransitousApi(options: MockTransitousOptions = {}) {
 
   function handleStoptimes(params: URLSearchParams) {
     const stopId = params.get("stopId") ?? "";
-    const requested = byId.get(stopId);
+    const center = params.get("center")?.split(",").map(Number);
+    const radius = Number(params.get("radius") ?? 0);
+    const inRadius = (s: MockStop) =>
+      center !== undefined && Math.hypot((s.lat - (center[0] ?? 0)) * 111_320, (s.lon - (center[1] ?? 0)) * 69_700) <= radius;
+    const requested: MockStop | undefined =
+      byId.get(stopId) ?? (center && radius > 0 ? { id: "", name: "center", lat: center[0] ?? 0, lon: center[1] ?? 0, modes: [], area: "" } : undefined);
     if (!requested) return { status: 404, body: { error: "stop not found" } };
     const arriveBy = params.get("arriveBy") === "true";
     const time = params.has("time") ? Date.parse(params.get("time") as string) : Date.now();
@@ -588,7 +620,9 @@ export function createMockTransitousApi(options: MockTransitousOptions = {}) {
     const n = Number(params.get("n") ?? 0);
     const modes = params.has("mode") ? (params.get("mode") as string).split(",").flatMap((m) => MODE_GROUPS[m] ?? [m]) : undefined;
     const fetchStops = params.get("fetchStops") === "true";
-    const ids = new Set(stops.filter((s) => s.id === stopId || s.parentId === stopId).map((s) => s.id));
+    const ids = new Set(
+      stops.filter((s) => (stopId && (s.id === stopId || s.parentId === stopId)) || (!byId.has(stopId) && inRadius(s))).map((s) => s.id),
+    );
 
     const events: Array<{ time: number; body: Record<string, unknown> }> = [];
     for (const trip of trips) {
@@ -631,7 +665,7 @@ export function createMockTransitousApi(options: MockTransitousOptions = {}) {
       status: 200,
       body: {
         stopTimes: kept.map((e) => e.body),
-        place: basePlace(requested),
+        place: requested.id ? basePlace(requested) : { name: requested.name, lat: requested.lat, lon: requested.lon },
         previousPageCursor: "prev",
         nextPageCursor: "next",
       },
@@ -725,9 +759,11 @@ export function createMockTransitousApi(options: MockTransitousOptions = {}) {
 
     const failure = options.fail?.[endpoint.name];
     if (failure === "timeout") throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
-    const { status, body } = typeof failure === "number" ? { status: failure, body: { error: "internal error" } } : endpoint.handle(url.searchParams);
-    violations.push(...validateResponse(url.pathname, status, body));
-    return Response.json(body, { status });
+    const result = typeof failure === "number" ? { status: failure, body: { error: "internal error" } } : endpoint.handle(url.searchParams);
+    // Validate what goes over the wire (undefined properties disappear).
+    const body: unknown = JSON.parse(JSON.stringify(result.body));
+    violations.push(...validateResponse(url.pathname, result.status, body));
+    return Response.json(body, { status: result.status });
   };
 
   return { fetch: fetchMock, requests, violations };

@@ -158,7 +158,7 @@ npm run check
 
 ## Die Tools im Detail
 
-Alle Tools akzeptieren Bahnhofsnamen in Alltagssprache („Köln“, „Düsseldorf Flughafen“, „Frankfurt Hbf“, auch „Koeln“) oder IDs (EVA-Nummer wie `8000085`, Transitous-Haltestellen-ID wie `de-DELFI_de:05124:11104`). Mit Transitous gehen auch Bus-/Tram-Haltestellen und – bei `find_connections`/`find_alternatives` – Adressen. Die Antwort nennt immer den tatsächlich verwendeten Bahnhof und – falls der Name nicht eindeutig war – weitere Treffer.
+Alle Tools akzeptieren Bahnhofsnamen in Alltagssprache („Köln“, „Düsseldorf Flughafen“, „Frankfurt Hbf“, auch „Koeln“) oder IDs (EVA-Nummer wie `8000085`, Transitous-Haltestellen-ID wie `de-DELFI_de:05124:11376_G`). Mit Transitous gehen auch Bus-/Tram-Haltestellen und – bei `find_connections`/`find_alternatives` – Adressen. Die Antwort nennt immer den tatsächlich verwendeten Bahnhof und – falls der Name nicht eindeutig war – weitere Treffer.
 
 Zeitangaben (`time`, `departure_time`): `jetzt` (Standard), `16:42` (heute), `+30` (in 30 Minuten), `2026-12-24T08:15` (deutsche Ortszeit) oder ISO 8601 mit Zeitzone.
 

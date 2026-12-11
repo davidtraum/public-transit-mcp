@@ -141,7 +141,8 @@ export function formatStation(station: Station | StationWithDistance, opts: { sh
     id: station.id,
     type: station.kind ? KIND_LABELS[station.kind] : undefined,
     provider: opts.showProvider ? station.providerId : undefined,
-    otherIds: station.stopIds.length > 1 ? station.stopIds.filter((id) => id !== station.id) : undefined,
+    // Ids that are a prefix of the main id (e.g. a station key of a platform) add nothing.
+    otherIds: station.stopIds.length > 1 ? station.stopIds.filter((id) => !station.id.startsWith(id)) : undefined,
     distanceKm: "distanceKm" in station ? roundKm(station.distanceKm) : undefined,
     category: station.category,
     latitude: station.coordinates?.latitude,

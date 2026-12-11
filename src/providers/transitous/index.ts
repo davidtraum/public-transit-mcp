@@ -21,9 +21,12 @@ import {
   mapStopTime,
   type Match,
   matchToStation,
+  nameKey,
+  type Place,
   type PlanResponse,
   placeId,
   placeToStation,
+  sameStation,
   type StopInfoResponse,
   type StoptimesResponse,
   toModes,
@@ -100,7 +103,7 @@ export class TransitousProvider implements TransitProvider {
       { text: query, language: [this.language], numResults: Math.min(Math.max(limit * 2, 10), 20) },
       { ttlSeconds: TTL.geocode, timeoutMs: TIMEOUT_MS.geocode },
     );
-    return rankMatches(matches, query)
+    return withoutDuplicates(rankMatches(matches, query))
       .slice(0, limit)
       .map((m) => matchToStation(m, this.id));
   }
@@ -153,16 +156,10 @@ export class TransitousProvider implements TransitProvider {
       },
       { ttlSeconds: TTL.nearby, timeoutMs: TIMEOUT_MS.geocode },
     );
-    // Platforms/bays share their parent station: keep one entry per station.
-    const byStation = new Map<string, StationWithDistance>();
-    for (const place of places) {
-      const id = placeId(place);
-      const isParent = !place.parentId;
-      if (byStation.has(id) && !isParent) continue;
+    return groupStops(places).map((place) => {
       const station = placeToStation(place, this.id);
-      byStation.set(id, { ...station, distanceKm: distanceKm(center, station.coordinates as Coordinates) });
-    }
-    return [...byStation.values()];
+      return { ...station, distanceKm: distanceKm(center, station.coordinates as Coordinates) };
+    });
   }
 
   // -------------------------------------------------------------------------
@@ -295,6 +292,54 @@ function rankMatches(matches: Match[], query: string): Match[] {
   return ranked
     .sort((a, b) => a.group - b.group || (a.group < 2 ? b.score - a.score : 0) || a.index - b.index)
     .map((r) => r.match);
+}
+
+/**
+ * One entry per station: platforms, bus bays and stop groups of the same
+ * station (same station key, or same name close by) are merged. The stop
+ * group ("…_G") or the shortest id represents them, with the union of modes.
+ */
+function groupStops(places: Place[]): Place[] {
+  const groups: Array<{ members: Place[]; key: string; name: string }> = [];
+  for (const place of places) {
+    const key = placeId(place);
+    const name = nameKey(place.name);
+    const group = groups.find(
+      (g) => g.key === key || (g.name === name && g.members.some((m) => sameStation(m, place))),
+    );
+    if (group) group.members.push(place);
+    else groups.push({ members: [place], key, name });
+  }
+  return groups.map(({ members }) => {
+    const representative = [...members].sort(
+      (a, b) =>
+        Number(!a.stopId?.endsWith("_G")) - Number(!b.stopId?.endsWith("_G")) ||
+        Number(Boolean(a.parentId)) - Number(Boolean(b.parentId)) ||
+        (a.stopId?.length ?? 0) - (b.stopId?.length ?? 0),
+    )[0] as Place;
+    const modes = unique(members.flatMap((m) => m.modes ?? []));
+    return { ...representative, ...(modes.length > 0 ? { modes } : {}) };
+  });
+}
+
+/**
+ * Drops geocoder matches that repeat a better-ranked one: the same stop from
+ * another dataset, or a place (parking, bike stand, building) of a station
+ * already listed.
+ */
+function withoutDuplicates(matches: Match[]): Match[] {
+  const kept: Match[] = [];
+  const near = (a: Match, b: Match) => distanceKm({ latitude: a.lat, longitude: a.lon }, { latitude: b.lat, longitude: b.lon }) < 0.5;
+  for (const match of matches) {
+    const name = nameKey(match.name);
+    const duplicate = kept.some((k) => {
+      if (!near(k, match)) return false;
+      if (nameKey(k.name) === name && (k.type === match.type || match.type !== "STOP")) return true;
+      return k.type === "STOP" && match.type !== "STOP" && name.includes(nameKey(k.name));
+    });
+    if (!duplicate) kept.push(match);
+  }
+  return kept;
 }
 
 function unique<T>(items: T[]): T[] {
