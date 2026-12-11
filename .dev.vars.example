@@ -1,0 +1,10 @@
+# Copy this file to .dev.vars for local development (`npm run dev`).
+# .dev.vars is git-ignored. In production use `npx wrangler secret put <NAME>`.
+
+# Deutsche Bahn API Marketplace credentials (https://developers.deutschebahn.com)
+DB_CLIENT_ID=your-client-id
+DB_API_KEY=your-api-key
+
+# Optional: protect the MCP endpoint. Clients must then send
+# "Authorization: Bearer <token>" or append "?token=<token>" to the URL.
+# MCP_AUTH_TOKEN=choose-a-long-random-string
