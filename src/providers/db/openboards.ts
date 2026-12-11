@@ -127,6 +127,7 @@ export function mapBoardEntry(
     : undefined;
   const destination = differingDestination ?? plannedDestination;
   const number = transport.journeyNumber !== undefined ? String(transport.journeyNumber) : undefined;
+  const replaced = [...new Set((entry.replacementFor ?? []).map((t) => `${t.journeyDescription} (${t.journeyNumber})`))];
 
   const messages = [
     ...new Set(
@@ -169,6 +170,7 @@ export function mapBoardEntry(
     stops: (transport.via ?? []).map((v) => stopRef(v, lookup)),
     messages,
     ...(journey.journeyCancelled ? { journeyCancelled: true } : {}),
+    ...(journey.type === "REPLACEMENT" || replaced.length > 0 ? { replacementFor: replaced } : {}),
   };
 }
 

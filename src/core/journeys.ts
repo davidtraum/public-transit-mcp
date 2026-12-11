@@ -321,6 +321,33 @@ function toEvent(entry: BoardEntry): LegEvent {
   };
 }
 
+/** Cancelled stops listed by name in a diversion warning. */
+const MAX_LISTED_STOPS = 5;
+
+/**
+ * Explains why a train serves a stop that is not on its regular route, e.g. a
+ * diverted RE 7 Wuppertal – Köln that stops in Düsseldorf today.
+ */
+function describeDiversion(dep: BoardEntry, to: StopRef, arr: BoardEntry | undefined): string | undefined {
+  // The arrival may be at another stop of the same city than `to`.
+  const atTarget = arr === undefined || arr.stop.id === to.id;
+  const targetCancelled = (atTarget && to.cancelled) || arr?.cancelled;
+  const targetAdditional = (atTarget && to.additional) || arr?.additional;
+  const additional = unique([
+    ...(dep.additional && !dep.cancelled ? [dep.stop.name] : []),
+    ...(targetAdditional && !targetCancelled ? [(arr?.stop ?? to).name] : []),
+  ]);
+  if (additional.length === 0) return undefined;
+
+  const text = `Zug hält außerplanmäßig in ${additional.join(" und ")}`;
+  const skipped = unique(dep.stops.filter((s) => s.cancelled).map((s) => s.name));
+  // For replacement trains every stop may be flagged as additional; "Ersatzzug" already says it all.
+  if (skipped.length === 0) return dep.replacementFor ? undefined : `Zusatzhalt: ${text}`;
+  const more = skipped.length - MAX_LISTED_STOPS;
+  const listed = skipped.slice(0, MAX_LISTED_STOPS).join(", ");
+  return `Umleitung: ${text}; entfallende Halte: ${listed}${more > 0 ? ` und ${more} weitere` : ""}`;
+}
+
 export function buildJourney(parts: Array<{ dep: BoardEntry; to: StopRef; arr?: BoardEntry }>): Journey {
   const legs: JourneyLeg[] = parts.map(({ dep, to, arr }) => {
     const warnings: string[] = [];
@@ -329,6 +356,11 @@ export function buildJourney(parts: Array<{ dep: BoardEntry; to: StopRef; arr?: 
       warnings.push(`Zug endet vorzeitig in ${dep.destination.name} (statt ${dep.plannedDestination.name})`);
     }
     if (dep.train.replacementBy) warnings.push(`Ersatzverkehr (${dep.train.replacementBy})`);
+    else if (dep.replacementFor) {
+      warnings.push(dep.replacementFor.length > 0 ? `Ersatzzug für ${dep.replacementFor.join(", ")}` : "Ersatzzug");
+    }
+    const diversion = describeDiversion(dep, to, arr);
+    if (diversion) warnings.push(diversion);
     return {
       journeyId: dep.journeyId,
       train: dep.train,

@@ -129,6 +129,8 @@ export interface BoardEntry {
   messages: string[];
   /** The whole journey is cancelled. */
   journeyCancelled?: boolean;
+  /** Set for replacement trains [Ersatzzug]: the trains being replaced (empty if unknown). */
+  replacementFor?: string[];
 }
 
 export interface Board {
