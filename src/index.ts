@@ -42,7 +42,7 @@ export default {
       return json({
         name: SERVER_NAME,
         version: SERVER_VERSION,
-        description: "MCP server for public transport information (ÖPNV / Deutsche Bahn).",
+        description: "MCP server for public transport information (ÖPNV / Deutsche Bahn / Transitous).",
         mcpEndpoint: `${url.origin}${MCP_PATH}`,
         transport: "Streamable HTTP (stateless)",
         authentication: env.MCP_AUTH_TOKEN ? "Bearer token required" : "none",

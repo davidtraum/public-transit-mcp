@@ -1,9 +1,10 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/cfworker";
 import { z } from "zod";
+import { type ConnectionResult, firstTransitLeg, searchConnections } from "./core/connections";
 import { UserFacingError } from "./core/errors";
-import { roundKm } from "./core/geo";
-import { planJourneys, type Journey } from "./core/journeys";
+import { distanceKm, roundKm } from "./core/geo";
+import type { Journey } from "./core/journeys";
 import { findNearbyDirect } from "./core/nearby";
 import type { ProviderContext, TransitProvider } from "./core/provider";
 import {
@@ -13,7 +14,7 @@ import {
   resolveTarget,
   type StationTarget,
 } from "./core/stations";
-import { normalize, trainKey } from "./core/text";
+import { scoreStationName, tokenize, trainKey } from "./core/text";
 import {
   addMinutes,
   describeNow,
@@ -24,27 +25,41 @@ import {
 } from "./core/time";
 import {
   type BoardEntry,
+  type Coordinates,
   REGIONAL_TRANSPORT_TYPES,
+  type Station,
+  type StationWithDistance,
   TRANSPORT_TYPES,
   type TransportType,
 } from "./core/types";
 import type { Env } from "./env";
 import { ProviderRegistry } from "./providers";
+import { type JourneyChoice, PROVIDER_ROLES, ProviderSelector, SELECTION_RULES } from "./providers/selection";
 import { compact, formatBoardEntry, formatJourney, formatStation } from "./tools/format";
 
-export const SERVER_NAME = "public-transit-mcp";
-export const SERVER_VERSION = "0.1.0";
+export { SERVER_NAME, SERVER_VERSION } from "./version";
+import { SERVER_NAME, SERVER_VERSION } from "./version";
 
-const INSTRUCTIONS = `Public transport information for Germany (currently Deutsche Bahn rail data: ICE/IC, RE/RB, S-Bahn – no buses, trams or subways).
+function instructions(withTransitous: boolean): string {
+  const coverage = withTransitous
+    ? "Public transport information for Germany (and many other countries): door-to-door journeys with any number of transfers incl. buses, trams, subways and walking (Transitous), plus Deutsche Bahn real-time boards, station facilities and elevator status."
+    : "Public transport information for Germany (currently Deutsche Bahn rail data: ICE/IC, RE/RB, S-Bahn – no buses, trams or subways).";
+  const connections = withTransitous
+    ? 'find_connections (door-to-door; origin/destination may be stations, bus stops or addresses)'
+    : "find_connections (direct trains first; one-transfer connections are added when there are few direct ones)";
+  return `${coverage}
 
 Which tool to use:
-- "When is the next train from A to B?" -> find_connections (direct trains first; one-transfer connections are added when there are few direct ones).
+- "When is the next train/bus from A to B?" -> ${connections}.
 - "My train X at 16:42 from A to B is late/cancelled – alternatives?" -> find_alternatives.
 - "Which station near X / near me has a direct train to Y?" -> find_direct_connections_nearby (accepts a station name or coordinates).
 - Departure/arrival boards -> get_departures / get_arrivals (use 'direction' to filter trains that stop at a given station).
 - Station facilities, accessibility, elevator status -> get_station_info. Station lookup -> search_stations / find_nearby_stations.
 
+The server picks the data provider per tool automatically; do not pass 'provider' unless the user asks for a specific one. Every response names the provider that answered ('provider') and its data sources ('source') – mention the source when presenting results.
+
 All times are German local time (Europe/Berlin). Station names may be given in plain language ("Köln", "Düsseldorf Hbf", "Frankfurt Flughafen"); responses state which station was used. A city name as destination matches all its stations (e.g. "Köln" also matches "Köln Messe/Deutz"). Answer in the user's language.`;
+}
 
 const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true } as const;
 
@@ -54,7 +69,9 @@ const common = {
   provider: z
     .string()
     .optional()
-    .describe("Data provider id (default: 'db' = Deutsche Bahn). See list_providers."),
+    .describe(
+      "Optional override of the data provider ('db' = Deutsche Bahn, 'transitous' = Transitous). Normally omit it: the server picks the right provider per tool (see list_providers).",
+    ),
   time: z
     .string()
     .optional()
@@ -68,7 +85,14 @@ const common = {
   regionalOnly: z
     .boolean()
     .optional()
-    .describe("Only regional trains (RE/RB/S-Bahn), e.g. for travellers with a Deutschlandticket."),
+    .describe("Only local/regional transport (RE/RB/S-Bahn, U-Bahn, tram, bus), e.g. for travellers with a Deutschlandticket."),
+  maxTransfers: z
+    .number()
+    .int()
+    .min(0)
+    .max(8)
+    .optional()
+    .describe("Maximum number of transfers. 0 = direct only. Default: no limit with Transitous routing; the DB fallback supports at most 1."),
 };
 
 function transportTypes(args: { transport_types?: TransportType[]; regional_only?: boolean }): TransportType[] | undefined {
@@ -100,7 +124,8 @@ async function run(handler: () => Promise<unknown>): Promise<ToolResult> {
 /** Mentions other candidates when a name was not matched exactly, so the model can correct a wrong guess. */
 function resolution(input: string, resolved: ResolvedStation): Record<string, unknown> | undefined {
   if (/^\d+$/.test(input.trim())) return undefined;
-  if (normalize(input) === normalize(resolved.station.name)) return undefined;
+  // Tokens treat spelling variants as equal, e.g. "Düsseldorf Hbf" = "Düsseldorf Hauptbahnhof".
+  if (tokenize(input).join(" ") === tokenize(resolved.station.name).join(" ")) return undefined;
   return { otherMatches: resolved.alternatives.slice(0, 3).map((s) => s.name) };
 }
 
@@ -111,13 +136,42 @@ function targetInfo(target: StationTarget): Record<string, unknown> {
   };
 }
 
+/** Runs a task with the chosen provider and – if it fails – with the fallback provider. */
+async function withFallback<T>(
+  choice: JourneyChoice,
+  task: (provider: TransitProvider) => Promise<T>,
+): Promise<{ value: T; provider: TransitProvider; notes: string[] }> {
+  try {
+    return { value: await task(choice.primary), provider: choice.primary, notes: choice.notes };
+  } catch (error) {
+    if (!choice.fallback) throw error;
+    if (!(error instanceof UserFacingError)) console.error(`${choice.primary.id} failed`, error);
+    const reason = error instanceof Error ? error.message : String(error);
+    const value = await task(choice.fallback);
+    return {
+      value,
+      provider: choice.fallback,
+      notes: [
+        ...choice.notes,
+        `${choice.primary.name} nicht verfügbar (${reason}) – Ergebnis von ${choice.fallback.name} (aus Abfahrtstafeln: nur Bahn, max. 1 Umstieg).`,
+      ],
+    };
+  }
+}
+
+/** Stop ids for a board request; addresses/places are passed as coordinates. */
+function boardStopIds(station: Station): string[] {
+  const c = station.coordinates;
+  return station.kind && c ? [`${c.latitude},${c.longitude}`] : station.stopIds;
+}
+
 export function createServer(env: Env, ctx: ProviderContext): McpServer {
   const registry = new ProviderRegistry(env, ctx);
+  const select = new ProviderSelector(registry);
   const server = new McpServer(
     { name: SERVER_NAME, version: SERVER_VERSION, title: "Public Transit (ÖPNV)" },
-    { instructions: INSTRUCTIONS, jsonSchemaValidator: new CfWorkerJsonSchemaValidator() },
+    { instructions: instructions(select.withTransitous), jsonSchemaValidator: new CfWorkerJsonSchemaValidator() },
   );
-  const provider = (id?: string): TransitProvider => registry.get(id);
 
   // -------------------------------------------------------------------------
   server.registerTool(
@@ -125,21 +179,27 @@ export function createServer(env: Env, ctx: ProviderContext): McpServer {
     {
       title: "List data providers",
       description:
-        "Lists the configured public transport data providers, their coverage and limitations, and the current server time.",
+        "Lists the public transport data providers, their roles, coverage and limitations, which provider answers which tool, and the current server time.",
       inputSchema: {},
       annotations: READ_ONLY,
     },
     () =>
       run(async () => ({
         now: describeNow(),
+        selection: select.withTransitous
+          ? "automatisch je Tool (der Parameter 'provider' überschreibt die Auswahl)"
+          : registry.automatic
+            ? `automatisch – nur ${registry.defaultId} ist konfiguriert`
+            : `fest: ${registry.defaultId} (DEFAULT_PROVIDER)`,
         defaultProvider: registry.defaultId,
+        rules: select.withTransitous ? SELECTION_RULES : undefined,
         providers: registry.status().map((status) => {
           let details: Record<string, unknown> = {};
           if (status.configured) {
             const p = registry.get(status.id);
             details = { description: p.description, coverage: p.coverage, attribution: p.attribution, capabilities: p.capabilities };
           }
-          return { ...status, ...details };
+          return { ...status, role: PROVIDER_ROLES[status.id], ...details };
         }),
       })),
   );
@@ -150,7 +210,7 @@ export function createServer(env: Env, ctx: ProviderContext): McpServer {
     {
       title: "Search stations",
       description:
-        "Finds stations by name (fuzzy, umlaut-insensitive). Returns ids, coordinates and station category (1 = largest). Use the returned name or id in the other tools.",
+        "Finds stations and stops by name (fuzzy, umlaut-insensitive): railway stations and – with Transitous – bus, tram and subway stops. Returns ids, coordinates and station category (1 = largest). Use the returned name in the other tools (an id only together with its provider).",
       inputSchema: {
         query: z.string().min(2).describe("Station name or part of it, e.g. 'Köln', 'Düsseldorf Flughafen', 'Frankfurt Hbf'."),
         limit: z.number().int().min(1).max(20).optional().describe("Maximum number of results (default 5)."),
@@ -160,9 +220,24 @@ export function createServer(env: Env, ctx: ProviderContext): McpServer {
     },
     (args) =>
       run(async () => {
-        const stations = await provider(args.provider).searchStations(args.query, args.limit ?? 5);
+        const providers = select.stationSearch(args.provider);
+        const limit = args.limit ?? 5;
+        const results = await Promise.allSettled(providers.map((p) => p.searchStations(args.query, limit)));
+        const lists = collect(providers, results);
+        // Merged lists show stops only (addresses are for the journey tools), ranked across providers.
+        const merged = mergeStations(lists, providers.length > 1);
+        if (providers.length > 1) {
+          merged.stations.sort(
+            (a, b) => scoreStationName(b.name, args.query, b.category) - scoreStationName(a.name, args.query, a.category),
+          );
+        }
+        const stations = merged.stations.slice(0, limit);
         if (stations.length === 0) throw new UserFacingError(`Kein Bahnhof gefunden für "${args.query}".`);
-        return { stations: stations.map(formatStation) };
+        return {
+          stations: stations.map((s) => formatStation(s, { showProvider: providers.length > 1 })),
+          ...providerInfo(providers, lists),
+          notes: merged.notes,
+        };
       }),
   );
 
@@ -172,7 +247,7 @@ export function createServer(env: Env, ctx: ProviderContext): McpServer {
     {
       title: "Find nearby stations",
       description:
-        "Lists railway stations around a location, nearest first. Give either a station name ('near') or coordinates. For addresses or places that are not stations, pass approximate latitude/longitude.",
+        "Lists stations and stops around a location, nearest first: railway stations and – with Transitous – bus, tram and subway stops. Give either a station name ('near') or coordinates. For addresses or places that are not stations, pass approximate latitude/longitude.",
       inputSchema: {
         near: z.string().optional().describe("Station name or id to search around."),
         latitude: z.number().min(-90).max(90).optional(),
@@ -185,22 +260,34 @@ export function createServer(env: Env, ctx: ProviderContext): McpServer {
     },
     (args) =>
       run(async () => {
-        const p = provider(args.provider);
-        if (!p.findNearbyStations) throw new UserFacingError(`Anbieter "${p.name}" unterstützt keine Umkreissuche.`);
-        const { center, label } = await resolveCenter(p, args);
-        const stations = await p.findNearbyStations(center, args.radius_km ?? 5, args.limit ?? 10);
+        const providers = select.stationSearch(args.provider).filter((p) => p.findNearbyStations);
+        if (providers.length === 0) {
+          const p = registry.get(args.provider);
+          throw new UserFacingError(`Anbieter "${p.name}" unterstützt keine Umkreissuche.`);
+        }
+        const { center, label } = await resolveCenter(providers, args);
+        const radiusKm = args.radius_km ?? 5;
+        const limit = args.limit ?? 10;
+        const results = await Promise.allSettled(
+          providers.map((p) => (p.findNearbyStations as NonNullable<TransitProvider["findNearbyStations"]>)(center, radiusKm, limit)),
+        );
+        const lists = collect(providers, results);
+        const merged = mergeStations(lists, providers.length > 1);
+        const stations = (merged.stations as StationWithDistance[]).sort((a, b) => a.distanceKm - b.distanceKm).slice(0, limit);
         return {
           center: label,
-          radiusKm: args.radius_km ?? 5,
-          stations: stations.map(formatStation),
+          radiusKm,
+          stations: stations.map((s) => formatStation(s, { showProvider: providers.length > 1 })),
           ...(stations.length === 0 ? { hint: "Keine Bahnhöfe im Umkreis – radius_km vergrößern." } : {}),
+          ...providerInfo(providers, lists),
+          notes: merged.notes,
         };
       }),
   );
 
   // -------------------------------------------------------------------------
   const boardSchema = {
-    station: z.string().describe("Station name or id, e.g. 'Düsseldorf Hbf' or '8000085'."),
+    station: z.string().describe("Station or stop name or id, e.g. 'Düsseldorf Hbf', '8000085' or a bus stop like 'Wuppertal Döppersberg'."),
     time: common.time,
     duration_minutes: z
       .number()
@@ -233,15 +320,16 @@ export function createServer(env: Env, ctx: ProviderContext): McpServer {
     },
     filter?: string,
   ) {
-    const p = provider(args.provider);
+    const choice = await select.board(args.provider, args.station);
+    const p = choice.provider;
     const now = new Date();
-    const resolved = await resolveStation(p, args.station);
+    const resolved = choice.resolved ?? (await resolveStation(p, args.station));
     const from = parseTimeInput(args.time, now);
     const until = addMinutes(from, args.duration_minutes ?? 60);
     const target = filter ? await resolveTarget(p, filter) : undefined;
     const result = await p.getBoard({
       kind,
-      stopIds: resolved.station.stopIds,
+      stopIds: boardStopIds(resolved.station),
       from,
       until,
       transportTypes: transportTypes(args),
@@ -262,9 +350,10 @@ export function createServer(env: Env, ctx: ProviderContext): McpServer {
       now: describeNow(now),
       [kind]: entries.slice(0, limit).map((e) => formatBoardEntry(e, from, { showStation: multiStation, viaCount: 3 })),
       more: entries.length > limit ? `${entries.length - limit} weitere Einträge (limit erhöhen)` : undefined,
-      ...(entries.length === 0 ? { hint: "Keine Züge im Zeitfenster – duration_minutes vergrößern oder Filter lockern." } : {}),
+      ...(entries.length === 0 ? { hint: "Keine Fahrten im Zeitfenster – duration_minutes vergrößern oder Filter lockern." } : {}),
       stationMessages: result.messages,
-      notes: result.truncated ? [`Tafel nur bis ${formatClock(result.coveredUntil)} vollständig.`] : [],
+      notes: [...choice.notes, ...(result.truncated ? [`Tafel nur bis ${formatClock(result.coveredUntil)} vollständig.`] : [])],
+      provider: p.id,
       source: p.attribution,
     };
   }
@@ -274,13 +363,13 @@ export function createServer(env: Env, ctx: ProviderContext): McpServer {
     {
       title: "Departure board",
       description:
-        "Real-time departure board of a station: time, delay, platform (incl. changes), direction, important via stops, cancellations and disruption messages. Use 'direction' to keep only trains that stop at a given station/city later on (e.g. 'Abfahrten in Düsseldorf Richtung Köln').",
+        "Real-time departure board of a station or stop: time, delay, platform (incl. changes), direction, important via stops, cancellations and disruption messages. Railway stations come from Deutsche Bahn, other stops (bus, tram, subway) from Transitous. Use 'direction' to keep only departures that stop at a given station/city later on (e.g. 'Abfahrten in Düsseldorf Richtung Köln').",
       inputSchema: {
         ...boardSchema,
         direction: z
           .string()
           .optional()
-          .describe("Only trains that later stop at this station or city, e.g. 'Köln' or 'Essen Hbf'."),
+          .describe("Only departures that later stop at this station or city, e.g. 'Köln' or 'Essen Hbf'."),
       },
       annotations: READ_ONLY,
     },
@@ -292,10 +381,10 @@ export function createServer(env: Env, ctx: ProviderContext): McpServer {
     {
       title: "Arrival board",
       description:
-        "Real-time arrival board of a station: time, delay, platform, origin, cancellations and disruption messages. Use 'coming_from' to keep only trains that previously stopped at a given station/city.",
+        "Real-time arrival board of a station or stop: time, delay, platform, origin, cancellations and disruption messages. Railway stations come from Deutsche Bahn, other stops from Transitous. Use 'coming_from' to keep only arrivals that previously stopped at a given station/city.",
       inputSchema: {
         ...boardSchema,
-        coming_from: z.string().optional().describe("Only trains that previously stopped at this station or city."),
+        coming_from: z.string().optional().describe("Only arrivals that previously stopped at this station or city."),
       },
       annotations: READ_ONLY,
     },
@@ -308,16 +397,13 @@ export function createServer(env: Env, ctx: ProviderContext): McpServer {
     {
       title: "Find connections A → B",
       description:
-        "Finds the next train connections from A to B with real-time data (departure, arrival, duration, platforms, delays, cancellations). Returns direct trains and – if there are few – connections with one transfer. Answers questions like 'Wann fährt der nächste Zug von Düsseldorf nach Köln?'.",
+        "Finds the next connections from A to B with real-time data (departure, arrival, duration, platforms, delays, cancellations). With Transitous (default when configured): door-to-door routing with any number of transfers, buses, trams, subways and walking legs; A and B may be stations, stops or addresses. Fallback (Deutsche Bahn boards): direct trains and – if there are few – connections with one transfer. Answers questions like 'Wann fährt der nächste Zug von Düsseldorf nach Köln?'.",
       inputSchema: {
-        from: z.string().describe("Origin station name or id, e.g. 'Düsseldorf Hbf'."),
-        to: z.string().describe("Destination station or city, e.g. 'Köln' (matches all Köln stations) or 'Köln Hbf'."),
+        from: z.string().describe("Origin: station, stop or address, e.g. 'Düsseldorf Hbf'."),
+        to: z.string().describe("Destination: station, city, stop or address, e.g. 'Köln' (city) or 'Köln Hbf'."),
         time: common.time,
         limit: z.number().int().min(1).max(10).optional().describe("Number of connections (default 5)."),
-        max_transfers: z
-          .union([z.literal(0), z.literal(1)])
-          .optional()
-          .describe("0 = direct trains only, 1 = also one transfer (default 1)."),
+        max_transfers: common.maxTransfers,
         window_minutes: z
           .number()
           .int()
@@ -325,52 +411,54 @@ export function createServer(env: Env, ctx: ProviderContext): McpServer {
           .max(480)
           .optional()
           .describe("Consider departures within this many minutes after 'time' (default 120)."),
-        min_transfer_minutes: z.number().int().min(0).max(60).optional().describe("Minimum transfer time (default 5)."),
+        min_transfer_minutes: z
+          .number()
+          .int()
+          .min(0)
+          .max(60)
+          .optional()
+          .describe("Minimum transfer time (default: realistic transfer times with Transitous, 5 minutes with DB)."),
         regional_only: common.regionalOnly,
         transport_types: common.transportTypes,
         include_walkable_stops: z
           .boolean()
           .optional()
-          .describe("Also depart from stop places in walking distance of the origin (default false)."),
+          .describe("DB only: also depart from stop places in walking distance of the origin (default false; Transitous always includes walks)."),
         provider: common.provider,
       },
       annotations: READ_ONLY,
     },
     (args) =>
       run(async () => {
-        const p = provider(args.provider);
         const now = new Date();
-        const [origin, target] = await Promise.all([resolveStation(p, args.from), resolveTarget(p, args.to)]);
         const departureAfter = parseTimeInput(args.time, now);
         const limit = args.limit ?? 5;
-        const plan = await planJourneys(p, {
-          origin: origin.station,
-          destination: target,
-          departureAfter,
-          windowMinutes: args.window_minutes ?? 120,
-          maxTransfers: args.max_transfers ?? 1,
-          transferSearch: "auto",
-          limit,
-          transportTypes: transportTypes(args),
-          minTransferMinutes: args.min_transfer_minutes ?? 5,
-          includeWalkableStops: args.include_walkable_stops ?? false,
-        });
+        const { value: plan, provider: p, notes } = await withFallback(
+          select.journeys(args.provider, [args.from, args.to]),
+          (provider) =>
+            searchConnections(provider, {
+              from: args.from,
+              to: args.to,
+              departureAfter,
+              windowMinutes: args.window_minutes ?? 120,
+              limit,
+              maxTransfers: args.max_transfers,
+              minTransferMinutes: args.min_transfer_minutes,
+              transportTypes: transportTypes(args),
+              includeWalkableStops: args.include_walkable_stops ?? false,
+              transferSearch: "auto",
+            }),
+        );
         return {
-          from: { station: origin.station.name, ...resolution(args.from, origin) },
-          to: targetInfo(target),
+          from: { station: plan.origin.station.name, ...resolution(args.from, plan.origin) },
+          to: targetInfo(plan.target),
           departureAfter: formatDateTime(departureAfter),
           now: describeNow(now),
           connections: plan.journeys.map((j) => formatJourney(j, departureAfter)),
-          ...(plan.journeys.length === 0
-            ? {
-                hint:
-                  args.max_transfers === 0
-                    ? "Keine Direktverbindung im Zeitfenster. Mit max_transfers=1 oder größerem window_minutes erneut versuchen."
-                    : "Keine Verbindung gefunden (max. 1 Umstieg, nur Schienenverkehr). Größeres window_minutes, anderen Zielbahnhof oder find_direct_connections_nearby versuchen.",
-              }
-            : {}),
+          ...(plan.journeys.length === 0 ? { hint: noConnectionHint(plan, args.max_transfers) } : {}),
           transferStationsChecked: plan.transferStationsChecked,
-          notes: plan.notes,
+          notes: [...notes, ...plan.notes],
+          provider: p.id,
           source: p.attribution,
         };
       }),
@@ -382,7 +470,7 @@ export function createServer(env: Env, ctx: ProviderContext): McpServer {
     {
       title: "Alternatives to a connection",
       description:
-        "Shows the real-time status of a given train (delay, cancellation, platform) and alternative connections from A to B around its departure time – other direct trains and one-transfer connections, sorted by arrival time. Use when a train is delayed/cancelled or the user asks 'Was ist die Alternative zu …?'.",
+        "Shows the real-time status of a given train or bus (delay, cancellation, platform) and alternative connections from A to B around its departure time, sorted by arrival time. With Transitous the alternatives include buses, trams and any number of transfers. Use when a train is delayed/cancelled or the user asks 'Was ist die Alternative zu …?'.",
       inputSchema: {
         from: z.string().describe("Origin station of the original connection."),
         to: z.string().describe("Destination station or city of the original connection."),
@@ -405,62 +493,73 @@ export function createServer(env: Env, ctx: ProviderContext): McpServer {
           .optional()
           .describe("Consider trains leaving up to this many minutes later (default 120)."),
         limit: z.number().int().min(1).max(10).optional().describe("Number of alternatives (default 5)."),
-        max_transfers: z.union([z.literal(0), z.literal(1)]).optional().describe("Default 1."),
-        min_transfer_minutes: z.number().int().min(0).max(60).optional().describe("Default 5."),
+        max_transfers: common.maxTransfers,
+        min_transfer_minutes: z.number().int().min(0).max(60).optional().describe("Default: realistic transfer times with Transitous, 5 minutes with DB."),
         regional_only: common.regionalOnly,
         include_walkable_stops: z
           .boolean()
           .optional()
-          .describe("Also consider stop places in walking distance of the origin (default true)."),
+          .describe("DB only: also consider stop places in walking distance of the origin (default true)."),
         provider: common.provider,
       },
       annotations: READ_ONLY,
     },
     (args) =>
       run(async () => {
-        const p = provider(args.provider);
         const now = new Date();
-        const [origin, target] = await Promise.all([resolveStation(p, args.from), resolveTarget(p, args.to)]);
         const departure = parseTimeInput(args.departure_time, now);
         const before = args.window_before_minutes ?? 15;
-        const plan = await planJourneys(p, {
-          origin: origin.station,
-          destination: target,
-          departureAfter: addMinutes(departure, -before),
-          windowMinutes: before + (args.window_after_minutes ?? 120),
-          maxTransfers: args.max_transfers ?? 1,
-          transferSearch: "always",
-          limit: 30,
-          transportTypes: transportTypes(args),
-          minTransferMinutes: args.min_transfer_minutes ?? 5,
-          includeWalkableStops: args.include_walkable_stops ?? true,
-        });
+        const limit = args.limit ?? 5;
+        const { value, provider: p, notes } = await withFallback(
+          select.journeys(args.provider, [args.from, args.to]),
+          async (provider) => {
+            const plan = await searchConnections(provider, {
+              from: args.from,
+              to: args.to,
+              departureAfter: addMinutes(departure, -before),
+              windowMinutes: before + (args.window_after_minutes ?? 120),
+              // The board planner filters itself; native routing returns the best options.
+              limit: provider.capabilities.journeyPlanning ? Math.min(limit + 5, 15) : 30,
+              maxTransfers: args.max_transfers,
+              minTransferMinutes: args.min_transfer_minutes,
+              transportTypes: transportTypes(args),
+              includeWalkableStops: args.include_walkable_stops ?? true,
+              transferSearch: "always",
+            });
+            const departures = plan.departures
+              ? { entries: plan.departures, notes: [] }
+              : await originDepartures(provider, plan, departure, before, transportTypes(args));
+            return { plan, departures };
+          },
+        );
+        const { plan, departures } = value;
 
-        const original = findOriginal(plan.departures, departure, args.train, target);
+        const original = findOriginal(departures.entries, departure, args.train, plan.target);
         const originalJourney = original
-          ? plan.journeys.find((j) => j.legs[0]?.journeyId === original.journeyId)
+          ? plan.journeys.find((j) => firstTransitLeg(j)?.journeyId === original.journeyId)
           : undefined;
         const earliestUseful = now.getTime() - 60_000;
         const alternatives = plan.journeys
           .filter((j) => j !== originalJourney && !j.cancelled && Date.parse(j.departureTime) >= earliestUseful)
-          .filter((j) => !original || j.legs[0]?.journeyId !== original.journeyId)
+          .filter((j) => !original || firstTransitLeg(j)?.journeyId !== original.journeyId)
           .sort(byArrival)
-          .slice(0, args.limit ?? 5);
+          .slice(0, limit);
 
         return {
-          from: { station: origin.station.name, ...resolution(args.from, origin) },
-          to: targetInfo(target),
+          from: { station: plan.origin.station.name, ...resolution(args.from, plan.origin) },
+          to: targetInfo(plan.target),
           now: describeNow(now),
           original: original
-            ? describeOriginal(original, originalJourney, departure, target)
+            ? describeOriginal(original, originalJourney, departure, plan.target)
             : {
                 found: false,
-                hint: `Kein Zug${args.train ? ` "${args.train}"` : ""} mit Abfahrt um ${formatClock(departure)} in ${origin.station.name} gefunden – Alternativen werden trotzdem angezeigt.`,
+                hint: `Kein Zug${args.train ? ` "${args.train}"` : ""} mit Abfahrt um ${formatClock(departure)} in ${plan.origin.station.name} gefunden – Alternativen werden trotzdem angezeigt.`,
               },
           alternatives: alternatives.map((j) => formatJourney(j, departure)),
           ...(alternatives.length === 0 ? { hint: "Keine Alternativen im Zeitfenster – window_after_minutes vergrößern." } : {}),
           transferStationsChecked: plan.transferStationsChecked,
-          notes: plan.notes,
+          notes: [...notes, ...departures.notes, ...plan.notes],
+          provider: p.id,
           source: p.attribution,
         };
       }),
@@ -472,7 +571,7 @@ export function createServer(env: Env, ctx: ProviderContext): McpServer {
     {
       title: "Nearby stations with a direct train",
       description:
-        "Checks all stations around a location for direct trains (no transfer) to a destination and lists them with distance, next departures and arrival times. Answers 'Welcher Bahnhof in der Nähe fährt ohne Umstieg nach XY?'. Give 'near' (station name) or latitude/longitude (for addresses/places, use approximate coordinates).",
+        "Checks all railway stations around a location for direct trains (no transfer) to a destination and lists them with distance, next departures and arrival times (Deutsche Bahn data). Answers 'Welcher Bahnhof in der Nähe fährt ohne Umstieg nach XY?'. Give 'near' (station name) or latitude/longitude (for addresses/places, use approximate coordinates).",
       inputSchema: {
         to: z.string().describe("Destination station or city, e.g. 'Köln' or 'Frankfurt Flughafen'."),
         near: z.string().optional().describe("Station name or id to search around."),
@@ -491,9 +590,14 @@ export function createServer(env: Env, ctx: ProviderContext): McpServer {
     },
     (args) =>
       run(async () => {
-        const p = provider(args.provider);
+        const p = select.dbTool(args.provider);
+        if (p.capabilities.maxStopsPerBoard < 2) {
+          throw new UserFacingError(
+            `find_direct_connections_nearby ist mit "${p.name}" nicht verfügbar (bräuchte eine Anfrage pro Station). Ohne 'provider' aufrufen oder find_connections nutzen.`,
+          );
+        }
         const now = new Date();
-        const [{ center, label, anchor }, target] = await Promise.all([resolveCenter(p, args), resolveTarget(p, args.to)]);
+        const [{ center, label, anchor }, target] = await Promise.all([resolveCenter([p], args), resolveTarget(p, args.to)]);
         const departureAfter = parseTimeInput(args.time, now);
         const windowMinutes = args.window_minutes ?? 120;
         const result = await findNearbyDirect(p, {
@@ -531,6 +635,7 @@ export function createServer(env: Env, ctx: ProviderContext): McpServer {
             ? { hint: "Kein Bahnhof im Umkreis mit Direktverbindung im Zeitfenster. radius_km oder window_minutes vergrößern, oder find_connections (mit Umstieg) nutzen." }
             : {}),
           notes: result.notes,
+          provider: p.id,
           source: p.attribution,
         };
       }),
@@ -542,7 +647,7 @@ export function createServer(env: Env, ctx: ProviderContext): McpServer {
     {
       title: "Station information",
       description:
-        "Station details: address, services (travel centre, lockers, toilets, parking, WiFi, DB Lounge …), opening hours, step-free access, mobility service, and the live status of elevators and escalators.",
+        "Railway station details (Deutsche Bahn): address, services (travel centre, lockers, toilets, parking, WiFi, DB Lounge …), opening hours, step-free access, mobility service, and the live status of elevators and escalators.",
       inputSchema: {
         station: z.string().describe("Station name or id."),
         provider: common.provider,
@@ -551,7 +656,7 @@ export function createServer(env: Env, ctx: ProviderContext): McpServer {
     },
     (args) =>
       run(async () => {
-        const p = provider(args.provider);
+        const p = select.dbTool(args.provider);
         if (!p.getStationDetails) throw new UserFacingError(`Anbieter "${p.name}" liefert keine Stationsdetails.`);
         const resolved = await resolveStation(p, args.station);
         const details = await p.getStationDetails(resolved.station);
@@ -575,6 +680,7 @@ export function createServer(env: Env, ctx: ProviderContext): McpServer {
               }
             : {}),
           warnings: details.warnings,
+          provider: p.id,
           source: p.attribution,
         };
       }),
@@ -587,10 +693,11 @@ export function createServer(env: Env, ctx: ProviderContext): McpServer {
 // Helpers
 // ---------------------------------------------------------------------------
 
+/** Resolves 'near' or latitude/longitude, trying the providers in order (e.g. DB, then Transitous for bus stops). */
 async function resolveCenter(
-  provider: TransitProvider,
+  providers: TransitProvider[],
   args: { near?: string; latitude?: number; longitude?: number },
-) {
+): Promise<{ center: Coordinates; label: string; anchor?: StationWithDistance }> {
   if (args.latitude !== undefined && args.longitude !== undefined) {
     return {
       center: { latitude: args.latitude, longitude: args.longitude },
@@ -599,13 +706,118 @@ async function resolveCenter(
     };
   }
   if (args.near) {
-    const { station } = await resolveStation(provider, args.near);
-    if (!station.coordinates) {
-      throw new UserFacingError(`Für "${station.name}" sind keine Koordinaten bekannt – bitte latitude/longitude angeben.`);
+    let lastError: unknown;
+    for (const provider of providers) {
+      try {
+        const { station } = await resolveStation(provider, args.near);
+        if (!station.coordinates) {
+          throw new UserFacingError(`Für "${station.name}" sind keine Koordinaten bekannt – bitte latitude/longitude angeben.`);
+        }
+        // With several providers the first one must match the input well, otherwise ask the next one.
+        if (providers.length > 1 && provider !== providers[providers.length - 1] && !nameFits(args.near, station)) continue;
+        return { center: station.coordinates, label: station.name, anchor: { ...station, distanceKm: 0 } };
+      } catch (error) {
+        lastError = error;
+      }
     }
-    return { center: station.coordinates, label: station.name, anchor: { ...station, distanceKm: 0 } };
+    throw lastError ?? new UserFacingError(`Kein Ort gefunden für "${args.near}".`);
   }
   throw new UserFacingError("Bitte 'near' (Bahnhof) oder 'latitude' und 'longitude' angeben.");
+}
+
+function nameFits(input: string, station: Station): boolean {
+  const name = tokenize(station.name);
+  return tokenize(input).every((t) => name.some((n) => n.startsWith(t)));
+}
+
+type ProviderList = { provider: TransitProvider; stations: Station[] };
+
+type ProviderLists = ProviderList[] & { failed: Array<{ provider: TransitProvider; error: unknown }> };
+
+/** Splits settled results into lists and failures; throws if every provider failed. */
+function collect(providers: TransitProvider[], results: PromiseSettledResult<Station[]>[]): ProviderLists {
+  const lists: ProviderList[] = [];
+  const failed: ProviderLists["failed"] = [];
+  results.forEach((r, i) => {
+    const provider = providers[i] as TransitProvider;
+    if (r.status === "fulfilled") lists.push({ provider, stations: r.value });
+    else failed.push({ provider, error: r.reason });
+  });
+  if (lists.length === 0 && failed[0]) throw failed[0].error;
+  return Object.assign(lists, { failed });
+}
+
+/**
+ * Merges the station lists of several providers. A stop that another
+ * provider already listed (same name, less than 1 km apart) is dropped; the
+ * kept entry remembers the other id. With `stopsOnly`, addresses are dropped.
+ */
+function mergeStations(lists: ProviderLists, stopsOnly: boolean) {
+  const stations: Station[] = [];
+  for (const { provider, stations: list } of lists) {
+    for (const station of list) {
+      if (stopsOnly && station.kind) continue;
+      const key = tokenize(station.name).join(" ");
+      const duplicate = stations.find(
+        (s) =>
+          s.providerId !== station.providerId &&
+          tokenize(s.name).join(" ") === key &&
+          (!s.coordinates || !station.coordinates || distanceKm(s.coordinates, station.coordinates) < 1),
+      );
+      if (duplicate) {
+        duplicate.extra = { ...duplicate.extra, [`${provider.id}Id`]: station.id };
+        continue;
+      }
+      stations.push({ ...station });
+    }
+  }
+  const notes = lists.failed.map(
+    (e) => `${e.provider.name} nicht verfügbar (${e.error instanceof Error ? e.error.message : String(e.error)}) – Liste unvollständig.`,
+  );
+  return { stations, notes };
+}
+
+function providerInfo(providers: TransitProvider[], lists: ProviderList[]): Record<string, unknown> {
+  const answered = lists.map((l) => l.provider);
+  if (providers.length === 1) {
+    const p = providers[0] as TransitProvider;
+    return { provider: p.id, source: p.attribution };
+  }
+  return { providers: answered.map((p) => p.id), source: answered.map((p) => p.attribution) };
+}
+
+function noConnectionHint(plan: ConnectionResult, maxTransfers: number | undefined): string {
+  if (plan.native) {
+    return "Keine Verbindung im Zeitfenster gefunden. Größeres window_minutes, andere Uhrzeit oder weniger Filter versuchen.";
+  }
+  return maxTransfers === 0
+    ? "Keine Direktverbindung im Zeitfenster. Mit max_transfers=1 oder größerem window_minutes erneut versuchen."
+    : "Keine Verbindung gefunden (max. 1 Umstieg, nur Schienenverkehr). Größeres window_minutes, anderen Zielbahnhof oder find_direct_connections_nearby versuchen.";
+}
+
+/** Departure board around the original departure (native routing has no board of its own). */
+async function originDepartures(
+  provider: TransitProvider,
+  plan: ConnectionResult,
+  departure: Date,
+  before: number,
+  types: TransportType[] | undefined,
+): Promise<{ entries: BoardEntry[]; notes: string[] }> {
+  try {
+    const board = await provider.getBoard({
+      kind: "departures",
+      stopIds: boardStopIds(plan.origin.station),
+      from: addMinutes(departure, -before),
+      until: addMinutes(departure, 60),
+      transportTypes: types,
+      allStops: true,
+      maxRequests: 1,
+    });
+    return { entries: board.entries, notes: [] };
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    return { entries: [], notes: [`Abfahrtstafel nicht abrufbar (${reason}) – Status des ursprünglichen Zugs unbekannt.`] };
+  }
 }
 
 function matchesTrain(entry: BoardEntry, train: string): boolean {

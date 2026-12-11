@@ -93,6 +93,17 @@ describe("DbProvider – stations", () => {
 });
 
 describe("DbProvider – boards", () => {
+  it("drops transport types OpenBoards does not know (long-distance buses, cable cars)", async () => {
+    const { api, provider } = setup();
+    const query = { kind: "departures" as const, stopIds: ["8000085"], from: at("16:30"), until: at("17:30") };
+    const none = await provider.getBoard({ ...query, transportTypes: ["COACH", "CABLE_CAR"] });
+    expect(none.entries).toEqual([]);
+    expect(api.requests).toHaveLength(0);
+    const regional = await provider.getBoard({ ...query, transportTypes: ["COACH", "REGIONAL_TRAIN"] });
+    expect(api.requests[0]?.body?.transportTypes).toEqual(["REGIONAL_TRAIN"]);
+    expect(regional.entries.map((e) => e.train.name)).toEqual(["RE 1", "RE 4", "RE 5"]);
+  });
+
   it("maps departures including delay, platform, stops and messages", async () => {
     const { api, provider } = setup();
     const board = await provider.getBoard({
