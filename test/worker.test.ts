@@ -182,6 +182,12 @@ describe("MCP endpoint", () => {
     expect(data.departures[3]).toMatchObject({ cancelled: "fällt aus", messages: ["Reparatur am Zug"] });
   });
 
+  it("does not list other matches when only the spelling of Hbf/Hauptbahnhof differs", async () => {
+    const { data } = await callTool("get_departures", { station: "Düsseldorf Hauptbahnhof", duration_minutes: 30 });
+    expect(data.station).toBe("Düsseldorf Hbf");
+    expect(data.otherMatches).toBeUndefined();
+  });
+
   it("returns station info with elevator status", async () => {
     const { data } = await callTool("get_station_info", { station: "Düsseldorf Hbf" });
     expect(data).toMatchObject({ name: "Düsseldorf Hbf", id: "8000085", stadaNumber: 1401, steplessAccess: "yes" });

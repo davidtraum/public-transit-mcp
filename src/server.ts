@@ -14,7 +14,7 @@ import {
   resolveTarget,
   type StationTarget,
 } from "./core/stations";
-import { normalize, scoreStationName, tokenize, trainKey } from "./core/text";
+import { scoreStationName, tokenize, trainKey } from "./core/text";
 import {
   addMinutes,
   describeNow,
@@ -124,7 +124,8 @@ async function run(handler: () => Promise<unknown>): Promise<ToolResult> {
 /** Mentions other candidates when a name was not matched exactly, so the model can correct a wrong guess. */
 function resolution(input: string, resolved: ResolvedStation): Record<string, unknown> | undefined {
   if (/^\d+$/.test(input.trim())) return undefined;
-  if (normalize(input) === normalize(resolved.station.name)) return undefined;
+  // Tokens treat spelling variants as equal, e.g. "Düsseldorf Hbf" = "Düsseldorf Hauptbahnhof".
+  if (tokenize(input).join(" ") === tokenize(resolved.station.name).join(" ")) return undefined;
   return { otherMatches: resolved.alternatives.slice(0, 3).map((s) => s.name) };
 }
 
