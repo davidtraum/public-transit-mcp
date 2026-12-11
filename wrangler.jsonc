@@ -1,0 +1,23 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "public-transit-mcp",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": { "enabled": true },
+
+  // Non-secret configuration. Secrets (DB_CLIENT_ID, DB_API_KEY, MCP_AUTH_TOKEN)
+  // are set with `npx wrangler secret put <NAME>` – never commit them here.
+  "vars": {
+    // Provider used when a tool call does not name one explicitly.
+    "DEFAULT_PROVIDER": "db",
+    // Language for station names and disruption texts: "deu" or "eng".
+    "RESPONSE_LANGUAGE": "deu"
+  }
+
+  // Optional: a KV namespace that caches the station index for the nearby search
+  // across all Cloudflare locations. Create it with
+  //   npx wrangler kv namespace create TRANSIT_CACHE
+  // and paste the printed block here:
+  // "kv_namespaces": [{ "binding": "TRANSIT_CACHE", "id": "<id>" }]
+}
